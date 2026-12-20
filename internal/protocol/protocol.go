@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -265,6 +266,19 @@ type Question struct {
 	ScopeFingerprint string `json:"scope_fingerprint,omitempty"`
 }
 
+func (q Question) IsManual() bool {
+	switch q.Kind {
+	case "refresh_materialized_view", "partition_reconfiguration", "backfill_not_null", "rename_compatibility_bridge", "rename_backfill", "reconcile_contract_sql":
+		return true
+	default:
+		return false
+	}
+}
+
+func (q Question) accepts(value string) bool {
+	return q.AllowsFreeform || len(q.Choices) == 0 || slices.Contains(q.Choices, value)
+}
+
 type Answers struct {
 	CurrentFingerprint string   `json:"current_fingerprint,omitempty"`
 	DesiredFingerprint string   `json:"desired_fingerprint,omitempty"`
@@ -336,14 +350,7 @@ func (r *Resolver) Resolve(question Question) (string, bool, error) {
 	if answer.Manual != nil {
 		return "", false, fmt.Errorf("answer %s includes manual work but this question does not accept it", id)
 	}
-	valid := question.AllowsFreeform || len(question.Choices) == 0
-	for _, choice := range question.Choices {
-		if answer.Value == choice {
-			valid = true
-			break
-		}
-	}
-	if !valid {
+	if !question.accepts(answer.Value) {
 		return "", false, fmt.Errorf("answer %s has invalid value %q", id, answer.Value)
 	}
 	r.used[id] = true
@@ -363,8 +370,18 @@ func (r *Resolver) ResolveManual(question Question) (ManualWork, bool, error) {
 	if question.ScopeFingerprint != "" && answer.QuestionFingerprint != question.ScopeFingerprint {
 		return ManualWork{}, false, fmt.Errorf("answer %s question fingerprint is stale: got %q want %q", id, answer.QuestionFingerprint, question.ScopeFingerprint)
 	}
+	work, err := answer.manualWork()
+	if err != nil {
+		return ManualWork{}, false, err
+	}
+	r.used[id] = true
+	return work, true, nil
+}
+
+func (answer Answer) manualWork() (ManualWork, error) {
+	id := answer.Kind + ":" + answer.Key
 	if answer.Value != "provided" || answer.Manual == nil {
-		return ManualWork{}, false, fmt.Errorf("manual answer %s must use value %q and include manual work", id, "provided")
+		return ManualWork{}, fmt.Errorf("manual answer %s must use value %q and include manual work", id, "provided")
 	}
 	work := *answer.Manual
 	switch work.ExecutionMode {
@@ -374,50 +391,51 @@ func (r *Resolver) ResolveManual(question Question) (ManualWork, bool, error) {
 		work.ExecutionMode = ManualNontransactionalOnce
 	}
 	if strings.TrimSpace(work.Summary) == "" {
-		return ManualWork{}, false, fmt.Errorf("manual answer %s requires a summary", id)
+		return ManualWork{}, fmt.Errorf("manual answer %s requires a summary", id)
 	}
 	if len(work.Statements) == 0 && work.ExecutionMode != ManualExternalAttestation {
-		return ManualWork{}, false, fmt.Errorf("manual answer %s requires statements", id)
+		return ManualWork{}, fmt.Errorf("manual answer %s requires statements", id)
 	}
 	if strings.ContainsAny(work.Summary, "\r\n") {
-		return ManualWork{}, false, fmt.Errorf("manual answer %s summary must be one line", id)
+		return ManualWork{}, fmt.Errorf("manual answer %s summary must be one line", id)
 	}
-	if work.ExecutionMode != ManualTransactionalOnce && work.ExecutionMode != ManualNontransactionalOnce && work.ExecutionMode != ManualOperatorBatched && work.ExecutionMode != ManualExternalAttestation {
-		return ManualWork{}, false, fmt.Errorf("manual answer %s execution_mode must be transactional_once, nontransactional_once, operator_batched, or external_attestation", id)
+	if answer.Kind != "rename_backfill" && (work.ExecutionMode == ManualOperatorBatched || work.ExecutionMode == ManualExternalAttestation) {
+		return ManualWork{}, fmt.Errorf("manual answer %s requires one-shot SQL, %s is only supported for rename_backfill", id, work.ExecutionMode)
 	}
 	for _, sql := range work.Statements {
 		if strings.TrimSpace(sql) == "" {
-			return ManualWork{}, false, fmt.Errorf("manual answer %s contains an empty SQL entry", id)
+			return ManualWork{}, fmt.Errorf("manual answer %s contains an empty SQL entry", id)
 		}
 	}
 	for _, sql := range work.VerificationSQL {
 		if strings.TrimSpace(sql) == "" || strings.ContainsAny(sql, "\r\n") {
-			return ManualWork{}, false, fmt.Errorf("manual answer %s verification SQL must be non-empty and one line", id)
+			return ManualWork{}, fmt.Errorf("manual answer %s verification SQL must be non-empty and one line", id)
 		}
 	}
 	switch work.ExecutionMode {
 	case ManualTransactionalOnce, ManualNontransactionalOnce:
 		if work.ProgressKey != "" || work.IdempotencyNotes != "" || len(work.RequiredEvidence) > 0 {
-			return ManualWork{}, false, fmt.Errorf("manual answer %s one-shot work cannot include operation-only fields", id)
+			return ManualWork{}, fmt.Errorf("manual answer %s one-shot work cannot include operation-only fields", id)
 		}
 	case ManualOperatorBatched:
 		if strings.TrimSpace(work.ProgressKey) == "" || strings.TrimSpace(work.IdempotencyNotes) == "" || len(work.VerificationSQL) != 1 || len(work.RequiredEvidence) > 0 {
-			return ManualWork{}, false, fmt.Errorf("manual answer %s operator_batched work requires progress_key, idempotency_notes, and exactly one completion query", id)
+			return ManualWork{}, fmt.Errorf("manual answer %s operator_batched work requires progress_key, idempotency_notes, and exactly one completion query", id)
 		}
 	case ManualExternalAttestation:
 		if len(work.Statements) > 0 || len(work.VerificationSQL) > 0 || work.ProgressKey != "" || work.IdempotencyNotes != "" || len(work.RequiredEvidence) == 0 {
-			return ManualWork{}, false, fmt.Errorf("manual answer %s external_attestation requires evidence categories and no SQL operation fields", id)
+			return ManualWork{}, fmt.Errorf("manual answer %s external_attestation requires evidence categories and no SQL operation fields", id)
 		}
 		previous := ""
 		for _, category := range work.RequiredEvidence {
 			if strings.TrimSpace(category) == "" || previous != "" && category <= previous {
-				return ManualWork{}, false, fmt.Errorf("manual answer %s evidence categories must be sorted and unique", id)
+				return ManualWork{}, fmt.Errorf("manual answer %s evidence categories must be sorted and unique", id)
 			}
 			previous = category
 		}
+	default:
+		return ManualWork{}, fmt.Errorf("manual answer %s execution_mode must be transactional_once, nontransactional_once, operator_batched, or external_attestation", id)
 	}
-	r.used[id] = true
-	return work, true, nil
+	return work, nil
 }
 
 func (r *Resolver) ValidateAllUsed() error {

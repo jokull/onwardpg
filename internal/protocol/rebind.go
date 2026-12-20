@@ -111,16 +111,9 @@ func questionMap(questions []Question) (map[string]Question, error) {
 }
 
 func answerValidForQuestion(answer Answer, question Question) bool {
-	if answer.Manual != nil {
-		return answer.Value == "provided" && len(answer.Manual.Statements) > 0
+	if question.IsManual() {
+		_, err := answer.manualWork()
+		return err == nil && question.accepts(answer.Value)
 	}
-	if question.AllowsFreeform || len(question.Choices) == 0 {
-		return true
-	}
-	for _, choice := range question.Choices {
-		if answer.Value == choice {
-			return true
-		}
-	}
-	return false
+	return answer.Manual == nil && question.accepts(answer.Value)
 }

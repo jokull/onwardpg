@@ -186,7 +186,7 @@ func choicesForQuestion(question protocol.Question, current, desired *pgschema.S
 		return result, nil
 	}
 
-	if isManualQuestion(question.Kind) {
+	if question.IsManual() {
 		return []protocol.DecisionChoice{{Hint: protocol.Hint{
 			Kind: "manual_sql", Action: question.Kind, Object: object, Name: name,
 		}, Hazards: []string{"manual_sql"}}}, nil
@@ -285,7 +285,7 @@ func matchQuestion(question protocol.Question, hint protocol.Hint, current, desi
 			return answer, true, nil
 		}
 	default:
-		if isManualQuestion(question.Kind) && hint.Kind == "manual_sql" && hint.Action == question.Kind {
+		if question.IsManual() && hint.Kind == "manual_sql" && hint.Action == question.Kind {
 			displayName := strings.Join(name, ".")
 			answer.Value = "provided"
 			answer.Manual = hint.Work
@@ -324,15 +324,6 @@ func manualQuestionNeedsProductVerification(kind string) bool {
 		return false
 	default:
 		return true
-	}
-}
-
-func isManualQuestion(kind string) bool {
-	switch kind {
-	case "refresh_materialized_view", "partition_reconfiguration", "backfill_not_null", "rename_compatibility_bridge", "rename_backfill", "reconcile_contract_sql":
-		return true
-	default:
-		return false
 	}
 }
 

@@ -407,9 +407,10 @@ graph remains a strict error.
 
 Without a typed `work` object, `manual_sql` writes a `needs_sql_edits` bundle
 with a phase-local TODO. Replace the named pocket and run verify. An agent may
-instead supply `transactional_once`, `nontransactional_once`,
-`operator_batched`, or `external_attestation` work directly. Operator-batched
-work is receipted under `operations/` and never enters a phase transaction. An
+instead supply `transactional_once` or `nontransactional_once` work directly.
+Column rename backfills also accept `operator_batched` and
+`external_attestation`. Both produce receipts under `operations/` and run
+outside the phase batches. An
 incomplete bundle exits 2 and cannot become immutable base history.
 
 A valid selected bundle remains replaceable because the bundle ID is explicit,

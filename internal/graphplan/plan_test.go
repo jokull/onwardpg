@@ -1893,6 +1893,19 @@ func TestBuildStagesApplicationBackfillBeforeNotNullContract(t *testing.T) {
 		!strings.Contains(planned.Batches[2].Statements[0].SQL, "DO $onwardpg$") || !strings.Contains(joinSQL(planned), "VALIDATE CONSTRAINT") {
 		t.Fatalf("backfill/contract = %#v", planned.Batches)
 	}
+	for _, work := range []*protocol.ManualWork{
+		{
+			Summary: "fill a date range", ExecutionMode: protocol.ManualOperatorBatched,
+			Statements:  []string{"UPDATE events SET occurred_on = CURRENT_DATE WHERE id BETWEEN $1 AND $2;"},
+			ProgressKey: "id", IdempotencyNotes: "repeat a range", VerificationSQL: []string{"SELECT true;"},
+		},
+		{Summary: "external job", ExecutionMode: protocol.ManualExternalAttestation, RequiredEvidence: []string{"job_report"}},
+	} {
+		strategyAnswers.Answers[1].Manual = work
+		if _, err := Build(current, desired, strategyAnswers, Options{}); err == nil || !strings.Contains(err.Error(), work.ExecutionMode) {
+			t.Errorf("phase-only backfill must reject %s, got %v", work.ExecutionMode, err)
+		}
+	}
 }
 
 func TestBuildRequiresFingerprintBoundIndexRenameAnswer(t *testing.T) {
