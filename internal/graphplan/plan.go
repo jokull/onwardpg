@@ -667,7 +667,9 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 		return result.Reconciliations[i].TransitionID < result.Reconciliations[j].TransitionID
 	})
 	if options.SchemaQualifier != nil && sourceSchema != "" {
-		applySchemaQualifier(&result, sourceSchema, *options.SchemaQualifier)
+		if err := applySchemaQualifier(&result, sourceSchema, *options.SchemaQualifier); err != nil {
+			return protocol.Result{}, err
+		}
 	}
 	if options.UnsortedDump {
 		markUnsortedDump(&result)
@@ -1823,8 +1825,21 @@ func renameIdentifierTokens(value string, renames map[string]string) string {
 	var result strings.Builder
 	result.Grow(len(value))
 	for i := 0; i < len(value); {
+		if strings.HasPrefix(value[i:], "::") {
+			// A cast can name either a bare or a schema-qualified type.
+			_, end, ok := catalogIdentifier(value, skipSQLSpace(value, i+2))
+			if ok {
+				if _, qualifiedEnd, qualified := identifierAfterDot(value, end); qualified {
+					end = qualifiedEnd
+				}
+				result.WriteString(value[i:end])
+				i = end
+				continue
+			}
+		}
 		name, next, identifier := nextSQLToken(value, i)
-		if to, renamed := renames[name]; identifier && renamed && !notColumnReferencePosition(value, i, next) {
+		after := skipSQLSpace(value, next)
+		if to, renamed := renames[name]; identifier && renamed && (after == len(value) || value[after] != '(' && value[after] != '.') {
 			if value[i] == '"' {
 				to = quote(to)
 			}
@@ -1837,26 +1852,35 @@ func renameIdentifierTokens(value string, renames map[string]string) string {
 	return result.String()
 }
 
-// notColumnReferencePosition reports whether the token value[start:end] is a
-// function name (the next non-space byte is "(") or a type name (the previous
-// non-space bytes are "::"). Neither can be a column reference.
-func notColumnReferencePosition(value string, start, end int) bool {
-	next := end
-	for next < len(value) && (value[next] == ' ' || value[next] == '\t' || value[next] == '\n') {
-		next++
+func skipSQLSpace(sql string, at int) int {
+	for at < len(sql) {
+		switch sql[at] {
+		case ' ', '\t', '\r', '\n', '\f':
+			at++
+		case '-', '/':
+			next := skipSQLProtectedText(sql, at)
+			if next == at {
+				return at
+			}
+			at = next
+		default:
+			return at
+		}
 	}
-	if next < len(value) && value[next] == '(' {
-		return true
+	return at
+}
+
+func identifierAfterDot(sql string, at int) (dot, end int, ok bool) {
+	dot = skipSQLSpace(sql, at)
+	if dot >= len(sql) || sql[dot] != '.' {
+		return 0, 0, false
 	}
-	previous := start
-	for previous > 0 && (value[previous-1] == ' ' || value[previous-1] == '\t' || value[previous-1] == '\n') {
-		previous--
-	}
-	return previous >= 2 && value[previous-1] == ':' && value[previous-2] == ':'
+	_, end, ok = catalogIdentifier(sql, skipSQLSpace(sql, dot+1))
+	return dot, end, ok
 }
 
 func isIdentifierStart(value byte) bool {
-	return value == '_' || value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z'
+	return value >= 0x80 || value == '_' || value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z'
 }
 func isIdentifierPart(value byte) bool {
 	return isIdentifierStart(value) || value >= '0' && value <= '9' || value == '$'

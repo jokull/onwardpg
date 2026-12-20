@@ -43,8 +43,14 @@ func schemaForQualifier(current, desired *pgschema.Snapshot, changes []change.Ch
 	return "", nil
 }
 
-func applySchemaQualifier(result *protocol.Result, schema, qualifier string) {
-	rewrite := func(sql string) string { return qualifySQL(sql, schema, qualifier) }
+func applySchemaQualifier(result *protocol.Result, schema, qualifier string) error {
+	var err error
+	rewrite := func(sql string) string {
+		if schema != qualifier && opaqueBodyUsesSchema(sql, schema) {
+			err = fmt.Errorf("cannot redirect an executable body referencing schema %q through a schema qualifier", schema)
+		}
+		return qualifySQL(sql, schema, qualifier)
+	}
 	rewriteAll := func(statements []string) []string {
 		sql := slices.Clone(statements)
 		for i := range sql {
@@ -63,6 +69,8 @@ func applySchemaQualifier(result *protocol.Result, schema, qualifier string) {
 		if statement.Manual != nil {
 			statement.Manual = rewriteWork(*statement.Manual)
 			statement.SQL = manualWorkSQL(*statement.Manual)
+		} else if strings.HasPrefix(statement.SQL, "DO $onwardpg") || slices.Contains(statement.Hazards, "trigger_function") {
+			statement.SQL = qualifySQL(statement.SQL, schema, qualifier)
 		} else {
 			statement.SQL = rewrite(statement.SQL)
 		}
@@ -81,6 +89,73 @@ func applySchemaQualifier(result *protocol.Result, schema, qualifier string) {
 		operation.BatchTemplate = rewriteAll(operation.BatchTemplate)
 		operation.CompletionSQL = rewrite(operation.CompletionSQL)
 	}
+	return err
+}
+
+// PostgreSQL can store executable code as a string in any procedural
+// language. Refuse to move it when it still names the source schema.
+func opaqueBodyUsesSchema(sql, schema string) bool {
+	var command string
+	executable := false
+	for i := 0; i < len(sql); {
+		word, end, identifier := nextSQLToken(sql, i)
+		switch {
+		case sql[i] == ';':
+			command, executable = "", false
+		case identifier && sql[i] != '"':
+			if command == "" {
+				command = strings.ToUpper(word)
+			}
+			if command == "DO" || command == "CREATE" && (strings.EqualFold(word, "FUNCTION") || strings.EqualFold(word, "PROCEDURE")) {
+				executable = true
+			}
+		case executable && (sql[i] == '\'' || sql[i] == '$'):
+			body := sql[i:end]
+			if sql[i] == '$' {
+				_, body, _ = strings.Cut(body[1:], "$")
+			}
+			if bodyReferencesSchema(body, schema) {
+				return true
+			}
+		}
+		i = end
+	}
+	return false
+}
+
+// Inspect strings as well, since a procedure may execute dynamic SQL.
+func bodyReferencesSchema(body, schema string) bool {
+	for i := 0; i < len(body); {
+		name, next, ok := catalogIdentifier(body, i)
+		if !ok {
+			i++
+			continue
+		}
+		if matchesSchema(body[i], name, schema) {
+			if _, _, qualified := identifierAfterDot(body, next); qualified {
+				return true
+			}
+		}
+		i = next
+	}
+	return false
+}
+
+func matchesSchema(first byte, name, schema string) bool {
+	if first == '"' || len(name) != len(schema) {
+		return name == schema
+	}
+	// PostgreSQL folds only ASCII letters in unquoted UTF-8 identifiers.
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != schema[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func qualifySQL(sql, schema, qualifier string) string {
@@ -103,13 +178,15 @@ func qualifySQL(sql, schema, qualifier string) string {
 				continue
 			}
 		}
-		if ok && name == schema && next < len(sql) && sql[next] == '.' {
-			if _, stop, found := catalogIdentifier(sql, next+1); found {
-				if qualifier != "" {
+		if ok && matchesSchema(sql[i], name, schema) {
+			if dot, stop, found := identifierAfterDot(sql, next); found {
+				if qualifier == "" {
+					out.WriteString(sql[next:dot])
+					out.WriteString(sql[dot+1 : stop])
+				} else {
 					out.WriteString(quote(qualifier))
-					out.WriteByte('.')
+					out.WriteString(sql[next:stop])
 				}
-				out.WriteString(sql[next+1 : stop])
 				i = stop
 				continue
 			}

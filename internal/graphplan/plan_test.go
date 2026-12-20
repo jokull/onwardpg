@@ -1524,7 +1524,7 @@ func TestBuildSchemaQualifierFollowsRenameWorkWithoutMutatingAnswers(t *testing.
 	after := before
 	after.Name = "new"
 	current, desired := snapshotForTest(t, table, before), snapshotForTest(t, table, after)
-	const sql = `UPDATE app.orders SET "new" = "old" WHERE id = :id;`
+	const sql = `UPDATE APP /* owner */ . orders SET "new" = "old" WHERE id = :id;`
 	work := &protocol.ManualWork{
 		Summary: "copy each row", ExecutionMode: protocol.ManualOperatorBatched,
 		ProgressKey: "id", IdempotencyNotes: "copy the same value",
@@ -1532,11 +1532,13 @@ func TestBuildSchemaQualifierFollowsRenameWorkWithoutMutatingAnswers(t *testing.
 	}
 	key := before.ObjectID().String()
 	qualifier := "tenant"
-	result := buildForTest(t, current, desired, []protocol.Answer{
+	answers := []protocol.Answer{
 		{Kind: "rename_column", Key: key, Value: after.ObjectID().String()},
 		{Kind: "rename_backfill_strategy", Key: key, Value: "manual_sql"},
 		{Kind: "rename_backfill", Key: key, Value: "provided", Manual: work},
-	}, Options{SchemaQualifier: &qualifier})
+	}
+	options := Options{SchemaQualifier: &qualifier}
+	result := buildForTest(t, current, desired, answers, options)
 	if result.Status != protocol.Planned || len(result.Operations) != 1 || len(result.Reconciliations) != 1 {
 		t.Fatalf("batched rename = %#v", result)
 	}
@@ -1544,7 +1546,7 @@ func TestBuildSchemaQualifierFollowsRenameWorkWithoutMutatingAnswers(t *testing.
 	if strings.Contains(joinSQL(result), `"app".`) || !strings.Contains(joinSQL(result), `DO $onwardpg$ BEGIN IF EXISTS (SELECT 1 FROM "tenant"."orders"`) {
 		t.Errorf("wrong schema in phase SQL: %s", joinSQL(result))
 	}
-	if !strings.Contains(operation.BatchTemplate[0], `UPDATE "tenant".orders`) ||
+	if !strings.Contains(operation.BatchTemplate[0], `UPDATE "tenant" /* owner */ . orders`) ||
 		!strings.Contains(operation.CompletionSQL, `FROM "tenant"."orders"`) ||
 		operation.BatchTemplate[0] != result.Reconciliations[0].Work.Statements[0] ||
 		operation.CompletionSQL != gateByKind(t, result.ContractGates, "manual_reconciliation").BooleanSQL {
@@ -1552,6 +1554,25 @@ func TestBuildSchemaQualifierFollowsRenameWorkWithoutMutatingAnswers(t *testing.
 	}
 	if work.Statements[0] != sql {
 		t.Fatalf("rewrote caller's backfill: %v", work.Statements)
+	}
+	work.Statements[0] = `DO $$ BEGIN UPDATE app.orders SET "new" = "old"; END $$;`
+	plan, err := Build(current, desired, protocol.Answers{
+		CurrentFingerprint: result.CurrentFingerprint, DesiredFingerprint: result.DesiredFingerprint, Answers: answers,
+	}, options)
+	if err == nil || !strings.Contains(err.Error(), "body") || len(plan.Operations) != 0 {
+		t.Fatalf("unsafe backfill block: %v, err %v", plan.Operations, err)
+	}
+}
+
+func TestBuildSchemaQualifierRejectsOpaqueWritesToTheSource(t *testing.T) {
+	qualifier := "tenant"
+	for _, body := range []string{`$function$DELETE FROM app.orders$function$`, `'DELETE FROM "app".orders'`} {
+		routine := pgschema.Routine{Schema: "app", Name: "clear_orders", Kind: "function", ReturnType: "void",
+			Definition: "CREATE OR REPLACE FUNCTION app.clear_orders() RETURNS void LANGUAGE sql AS " + body}
+		plan, err := Build(pgschema.New(), snapshotForTest(t, routine), protocol.Answers{}, Options{SchemaQualifier: &qualifier})
+		if err == nil || !strings.Contains(err.Error(), "body") || len(plan.Statements) != 0 {
+			t.Errorf("unsafe body in qualified routine: %s, err %v", joinSQL(plan), err)
+		}
 	}
 }
 
