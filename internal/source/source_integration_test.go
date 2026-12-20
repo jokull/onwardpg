@@ -145,6 +145,24 @@ func TestLoadGraphProjectsCatalogDependencies(t *testing.T) {
 	}
 }
 
+func TestLoadGraphBlocksOnlyUserColumnOptions(t *testing.T) {
+	url := os.Getenv("ONWARDPG_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set ONWARDPG_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	ddl := []byte(`
+CREATE TABLE public.orders (id bigint, status text);
+ALTER TABLE public.orders ALTER COLUMN status SET (n_distinct = -0.5);
+`)
+	graph, err := LoadDDLGraphForComparison(t.Context(), ddl, "column-options.sql", url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := graph.Unsupported(); !reflect.DeepEqual(got, []string{"column_options:public.orders.status"}) {
+		t.Fatalf("expected only the column with n_distinct to block planning, got %v", got)
+	}
+}
+
 func TestLoadGraphBlocksPreviouslyBlindCatalogFamilies(t *testing.T) {
 	url := os.Getenv("ONWARDPG_TEST_DATABASE_URL")
 	if url == "" {
