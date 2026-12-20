@@ -6,7 +6,7 @@ package semantichint
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/jokull/onwardpg/internal/graphplan"
@@ -37,36 +37,56 @@ func Decisions(questions []protocol.Question, current, desired *pgschema.Snapsho
 // confirms the destructive removal.
 func MatchQuestions(questions []protocol.Question, hints []protocol.Hint, current, desired *pgschema.Snapshot) (Match, error) {
 	result := Match{Used: make(map[int]bool)}
+	if len(hints) == 0 {
+		return result, nil
+	}
+	byChoice := make(map[string][]int, len(hints))
+	for index, hint := range hints {
+		if err := hint.Validate(); err != nil {
+			return Match{}, fmt.Errorf("hint %d: %w", index+1, err)
+		}
+		// Identity assertions can confirm renames. Manual work supplies the
+		// contents of a choice and is validated when the answer is consumed.
+		if hint.Kind == "identity" {
+			hint.Kind = "rename"
+		}
+		hint.Work = nil
+		key, err := hint.CanonicalKey()
+		if err != nil {
+			return Match{}, err
+		}
+		byChoice[key] = append(byChoice[key], index)
+	}
 	for _, question := range questions {
-		var matched []struct {
-			index  int
-			answer protocol.Answer
+		choices, err := choicesForQuestion(question, current, desired)
+		if err != nil {
+			return Match{}, err
 		}
-		for index, hint := range hints {
-			answer, match, err := matchQuestion(question, hint, current, desired)
+		if len(choices) != len(question.Choices) {
+			return Match{}, fmt.Errorf("invalid choices for %s:%s", question.Kind, question.Key)
+		}
+		var matched []int
+		var answer protocol.Answer
+		for i, choice := range choices {
+			key, err := choice.Hint.CanonicalKey()
 			if err != nil {
-				return Match{}, fmt.Errorf("hint %d: %w", index+1, err)
+				return Match{}, err
 			}
-			if match {
-				matched = append(matched, struct {
-					index  int
-					answer protocol.Answer
-				}{index: index, answer: answer})
+			for _, index := range byChoice[key] {
+				matched = append(matched, index+1)
+				answer = answerForChoice(question, question.Choices[i], hints[index])
 			}
 		}
-		if len(matched) > 1 {
-			indices := make([]int, len(matched))
-			for i := range matched {
-				indices[i] = matched[i].index + 1
-			}
-			return Match{}, fmt.Errorf("contradictory hints %v resolve %s:%s", indices, question.Kind, question.Key)
-		}
-		if len(matched) == 0 {
+		switch len(matched) {
+		case 0:
 			continue
+		case 1:
+			result.Used[matched[0]-1] = true
+			result.Answers = append(result.Answers, answer)
+		default:
+			slices.Sort(matched)
+			return Match{}, fmt.Errorf("contradictory hints %v resolve %s:%s", matched, question.Kind, question.Key)
 		}
-		selected := matched[0]
-		result.Used[selected.index] = true
-		result.Answers = append(result.Answers, selected.answer)
 	}
 	return result, nil
 }
@@ -201,118 +221,30 @@ func choicesForQuestion(question protocol.Question, current, desired *pgschema.S
 	}}, nil
 }
 
-func matchQuestion(question protocol.Question, hint protocol.Hint, current, desired *pgschema.Snapshot) (protocol.Answer, bool, error) {
-	if err := hint.Validate(); err != nil {
-		return protocol.Answer{}, false, err
+func answerForChoice(question protocol.Question, value string, hint protocol.Hint) protocol.Answer {
+	answer := protocol.Answer{
+		Kind: question.Kind, Key: question.Key, Value: value,
+		QuestionFingerprint: question.ScopeFingerprint, Manual: hint.Work,
 	}
-	answer := protocol.Answer{Kind: question.Kind, Key: question.Key, QuestionFingerprint: question.ScopeFingerprint}
-	if isIdentityRenameQuestion(question.Kind) {
-		from, ok := findID(current, question.Key)
-		if !ok {
-			return answer, false, nil
-		}
-		object, fromName, err := reference(from)
-		if err != nil {
-			return answer, false, err
-		}
-		switch {
-		case hint.Kind == "preserve" && hint.Object == object && equal(hint.Name, fromName) && contains(question.Choices, "preserve"):
-			answer.Value = "preserve"
-			return answer, true, nil
-		case hint.Kind == "drop" && hint.Object == object && equal(hint.Name, fromName):
-			answer.Value = "create"
-			return answer, true, nil
-		case (hint.Kind == "rename" || hint.Kind == "identity") && hint.Object == object && equal(hint.From, fromName):
-			for _, choice := range question.Choices {
-				to, ok := findID(desired, choice)
-				if !ok {
-					continue
-				}
-				toObject, toName, err := reference(to)
-				if err != nil {
-					return answer, false, err
-				}
-				if toObject == hint.Object && equal(hint.To, toName) {
-					answer.Value = choice
-					return answer, true, nil
-				}
-			}
-		}
-		return answer, false, nil
+	if hint.Kind != "manual_sql" || hint.Work != nil {
+		return answer
 	}
-
-	id, ok := findID(current, question.Key)
-	if !ok {
-		id, ok = findID(desired, question.Key)
+	displayName := strings.Join(hint.Name, ".")
+	answer.Manual = &protocol.ManualWork{
+		Summary:       "Provide reviewed " + question.Kind + " SQL for " + displayName,
+		ExecutionMode: protocol.ManualTransactionalOnce,
+		Statements: []string{
+			"-- ONWARDPG TODO: replace this comment with reviewed SQL for " + question.Kind + " on " + displayName + ".\n" +
+				"-- Planner analysis: " + question.Message + "\n" +
+				"-- Expected effect: complete the named operation and converge to the desired catalog state.",
+		},
 	}
-	if !ok {
-		return answer, false, nil
-	}
-	object, name, err := reference(id)
-	if err != nil {
-		return answer, false, err
-	}
-	if !equal(hint.Name, name) {
-		return answer, false, nil
-	}
-	if hint.Kind != "type_change" && hint.Kind != "rollout" && hint.Kind != "rename_backfill" && hint.Kind != "reconcile" && hint.Object != object {
-		return answer, false, nil
-	}
-	switch question.Kind {
-	case "drop":
-		if hint.Kind == "drop" {
-			answer.Value = "drop"
-			return answer, true, nil
-		}
-	case "type_change":
-		if hint.Kind == "type_change" && object == "column" {
-			answer.Value = hint.Strategy
-			return answer, true, nil
-		}
-	case "set_not_null":
-		if hint.Kind == "rollout" && object == "column" && contains(question.Choices, hint.Strategy) {
-			answer.Value = hint.Strategy
-			return answer, true, nil
-		}
-	case "rename_backfill_strategy":
-		if hint.Kind == "rename_backfill" && object == "column" && contains(question.Choices, hint.Strategy) {
-			answer.Value = hint.Strategy
-			return answer, true, nil
-		}
-	case "reconcile_contract":
-		if hint.Kind == "reconcile" && hint.Object == object && contains(question.Choices, hint.Strategy) {
-			answer.Value = hint.Strategy
-			return answer, true, nil
-		}
-	default:
-		if question.IsManual() && hint.Kind == "manual_sql" && hint.Action == question.Kind {
-			displayName := strings.Join(name, ".")
-			answer.Value = "provided"
-			answer.Manual = hint.Work
-			if answer.Manual == nil {
-				answer.Manual = &protocol.ManualWork{
-					Summary:       "Provide reviewed " + question.Kind + " SQL for " + displayName,
-					ExecutionMode: protocol.ManualTransactionalOnce,
-					Statements: []string{
-						"-- ONWARDPG TODO: replace this comment with reviewed SQL for " + question.Kind + " on " + displayName + ".\n" +
-							"-- Planner analysis: " + question.Message + "\n" +
-							"-- Expected effect: complete the named operation and converge to the desired catalog state.",
-					},
-				}
-				if manualQuestionNeedsProductVerification(question.Kind) {
-					answer.Manual.VerificationSQL = []string{
-						"SELECT false /* ONWARDPG TODO: replace with an exact boolean postcondition */",
-					}
-				}
-			}
-			return answer, true, nil
-		}
-		if hint.Kind == "confirm" && hint.Action == question.Kind && len(question.Choices) == 1 {
-			answer.Value = question.Choices[0]
-			return answer, true, nil
+	if manualQuestionNeedsProductVerification(question.Kind) {
+		answer.Manual.VerificationSQL = []string{
+			"SELECT false /* ONWARDPG TODO: replace with an exact boolean postcondition */",
 		}
 	}
-	return answer, false, nil
+	return answer
 }
 
 func manualQuestionNeedsProductVerification(kind string) bool {
@@ -373,12 +305,11 @@ func findID(snapshot *pgschema.Snapshot, value string) (pgschema.ID, bool) {
 	if snapshot == nil {
 		return pgschema.ID{}, false
 	}
-	for _, id := range snapshot.IDs() {
-		if id.String() == value {
-			return id, true
-		}
+	ids := snapshot.IDsForKey(value)
+	if len(ids) != 1 {
+		return pgschema.ID{}, false
 	}
-	return pgschema.ID{}, false
+	return ids[0], true
 }
 
 func reference(id pgschema.ID) (string, []string, error) {
@@ -397,40 +328,4 @@ func reference(id pgschema.ID) (string, []string, error) {
 		return "", nil, fmt.Errorf("invalid graph object identity %#v", id)
 	}
 	return string(id.Kind), name, nil
-}
-
-func contains(values []string, wanted string) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
-}
-
-func equal(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func Unused(hints []protocol.Hint, used map[int]bool) []protocol.Hint {
-	var result []protocol.Hint
-	for index, hint := range hints {
-		if !used[index] {
-			result = append(result, hint)
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		left, _ := result[i].CanonicalKey()
-		right, _ := result[j].CanonicalKey()
-		return left < right
-	})
-	return result
 }

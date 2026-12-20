@@ -1,6 +1,7 @@
 package semantichint
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -73,7 +74,7 @@ func TestResolveWorkspaceRequiresExplicitRenameOrPreserveIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pending.Result.Status != protocol.NeedsInput || len(pending.Result.Questions) != 1 ||
-		!contains(pending.Result.Questions[0].Choices, "preserve") {
+		!slices.Contains(pending.Result.Questions[0].Choices, "preserve") {
 		t.Fatalf("workspace ambiguity = %#v", pending)
 	}
 	preserved, err := Resolve(current, desired, []protocol.Hint{{
@@ -82,7 +83,7 @@ func TestResolveWorkspaceRequiresExplicitRenameOrPreserveIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preserved.Result.Status != protocol.Planned || !contains(preserved.Result.Preserved, from.ObjectID().String()) ||
+	if preserved.Result.Status != protocol.Planned || !slices.Contains(preserved.Result.Preserved, from.ObjectID().String()) ||
 		strings.Contains(joinResolutionSQL(preserved), "RENAME TO") {
 		t.Fatalf("preserved workspace object = %#v", preserved)
 	}
