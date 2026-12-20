@@ -7,6 +7,7 @@
 package pgschema
 
 import (
+	"container/heap"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -889,6 +890,9 @@ type Batch struct {
 // Batches returns strongly connected components in dependency order. It is
 // deterministic and does not silently flatten a cycle.
 func (s *Snapshot) Batches() []Batch {
+	if len(s.objects) == 0 {
+		return nil
+	}
 	components := s.components()
 	componentOf := make(map[ID]int, len(s.objects))
 	for i, component := range components {
@@ -897,70 +901,77 @@ func (s *Snapshot) Batches() []Batch {
 		}
 	}
 
-	dependents := make([]map[int]struct{}, len(components))
+	// Count each edge between components once in each direction. Multiple
+	// edges to the same component are retired together when it runs.
+	dependents := make([][]int, len(components))
 	remaining := make([]int, len(components))
-	for i := range components {
-		dependents[i] = make(map[int]struct{})
-	}
 	for id, dependencies := range s.deps {
 		from := componentOf[id]
 		for dependency := range dependencies {
 			to := componentOf[dependency]
-			if from == to {
-				continue
-			}
-			if _, exists := dependents[to][from]; !exists {
-				dependents[to][from] = struct{}{}
+			if from != to {
+				dependents[to] = append(dependents[to], from)
 				remaining[from]++
 			}
 		}
 	}
 
-	ready := make([]int, 0, len(components))
+	ready := &componentQueue{snapshot: s, components: components}
 	for i, count := range remaining {
 		if count == 0 {
-			ready = append(ready, i)
+			ready.indices = append(ready.indices, i)
 		}
 	}
-	var batches []Batch
-	for len(ready) > 0 {
-		sort.Slice(ready, func(i, j int) bool {
-			return s.lessComponent(components[ready[i]], components[ready[j]])
-		})
-		componentIndex := ready[0]
-		ready = ready[1:]
-		component := components[componentIndex]
+	heap.Init(ready)
+	batches := make([]Batch, 0, len(components))
+	for ready.Len() > 0 {
+		i := heap.Pop(ready).(int)
+		component := components[i]
 		objects := make([]Object, 0, len(component))
 		for _, id := range component {
 			objects = append(objects, s.objects[id])
 		}
 		batches = append(batches, Batch{Objects: objects, Cyclic: s.cyclic(component)})
-		for dependent := range dependents[componentIndex] {
+		for _, dependent := range dependents[i] {
 			remaining[dependent]--
 			if remaining[dependent] == 0 {
-				ready = append(ready, dependent)
+				heap.Push(ready, dependent)
 			}
 		}
 	}
 	return batches
 }
 
-// lessComponent preserves PostgreSQL column declaration order when otherwise
-// independent columns of the same relation become ready together. Their
-// graph edges correctly say that either may be created after the table, but
-// ADD COLUMN order determines the physical attnum that catalog inspection
-// observes and that onwardpg receipts. All other ties retain canonical object
-// identity ordering.
-func (s *Snapshot) lessComponent(left, right []ID) bool {
-	if len(left) == 1 && len(right) == 1 && left[0].Kind == KindColumn && right[0].Kind == KindColumn &&
-		left[0].Schema == right[0].Schema && left[0].Name == right[0].Name {
-		leftColumn, leftOK := s.objects[left[0]].(Column)
-		rightColumn, rightOK := s.objects[right[0]].(Column)
-		if leftOK && rightOK && leftColumn.Position != rightColumn.Position {
-			return leftColumn.Position < rightColumn.Position
+// Newly ready components compete with the entire queue, including work
+// that was ready before the last step.
+type componentQueue struct {
+	snapshot   *Snapshot
+	components [][]ID
+	indices    []int
+}
+
+func (q *componentQueue) Len() int      { return len(q.indices) }
+func (q *componentQueue) Swap(i, j int) { q.indices[i], q.indices[j] = q.indices[j], q.indices[i] }
+func (q *componentQueue) Push(x any)    { q.indices = append(q.indices, x.(int)) }
+func (q *componentQueue) Pop() any {
+	last := len(q.indices) - 1
+	index := q.indices[last]
+	q.indices = q.indices[:last]
+	return index
+}
+
+func (q *componentQueue) Less(i, j int) bool {
+	left, right := q.components[q.indices[i]][0], q.components[q.indices[j]][0]
+	// ADD COLUMN order determines physical positions. Use the same key for
+	// every component, including a cycle whose first object is a column.
+	if left.Kind == KindColumn && right.Kind == KindColumn && left.Schema == right.Schema && left.Name == right.Name {
+		a, _ := q.snapshot.objects[left].(Column)
+		b, _ := q.snapshot.objects[right].(Column)
+		if a.Position != b.Position {
+			return a.Position < b.Position
 		}
 	}
-	return lessID(left[0], right[0])
+	return lessID(left, right)
 }
 
 func (s *Snapshot) cyclic(component []ID) bool {
@@ -971,39 +982,37 @@ func (s *Snapshot) cyclic(component []ID) bool {
 	return selfEdge
 }
 
+// Tarjan's algorithm finds the cycles. Only the order within each
+// component matters here. The ready queue orders the components.
 func (s *Snapshot) components() [][]ID {
-	var (
-		index      int
-		stack      []ID
-		onStack    = make(map[ID]bool, len(s.objects))
-		indices    = make(map[ID]int, len(s.objects))
-		lowlink    = make(map[ID]int, len(s.objects))
-		components [][]ID
-	)
-	for _, id := range s.IDs() {
-		indices[id] = -1
+	type node struct {
+		index, low int
+		onStack    bool
 	}
+	nodes := make(map[ID]*node, len(s.objects))
+	var stack []ID
+	components := make([][]ID, 0, len(s.objects))
 	var visit func(ID)
 	visit = func(id ID) {
-		indices[id], lowlink[id] = index, index
-		index++
-		stack, onStack[id] = append(stack, id), true
-		for _, dependency := range s.Dependencies(id) {
-			if indices[dependency] == -1 {
+		n := &node{index: len(nodes), low: len(nodes), onStack: true}
+		nodes[id] = n
+		stack = append(stack, id)
+		for dependency := range s.deps[id] {
+			if other := nodes[dependency]; other == nil {
 				visit(dependency)
-				lowlink[id] = min(lowlink[id], lowlink[dependency])
-			} else if onStack[dependency] {
-				lowlink[id] = min(lowlink[id], indices[dependency])
+				n.low = min(n.low, nodes[dependency].low)
+			} else if other.onStack {
+				n.low = min(n.low, other.index)
 			}
 		}
-		if lowlink[id] != indices[id] {
+		if n.low != n.index {
 			return
 		}
 		var component []ID
 		for {
 			last := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			onStack[last] = false
+			nodes[last].onStack = false
 			component = append(component, last)
 			if last == id {
 				break
@@ -1012,8 +1021,8 @@ func (s *Snapshot) components() [][]ID {
 		sortIDs(component)
 		components = append(components, component)
 	}
-	for _, id := range s.IDs() {
-		if indices[id] == -1 {
+	for _, id := range s.canonicalOrder() {
+		if nodes[id] == nil {
 			visit(id)
 		}
 	}
@@ -1021,7 +1030,9 @@ func (s *Snapshot) components() [][]ID {
 }
 
 func sortIDs(ids []ID) {
-	sort.Slice(ids, func(i, j int) bool { return lessID(ids[i], ids[j]) })
+	if len(ids) > 1 {
+		sort.Slice(ids, func(i, j int) bool { return lessID(ids[i], ids[j]) })
+	}
 }
 
 // lessID is the allocation-free canonical order for typed object identities.

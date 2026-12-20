@@ -93,6 +93,42 @@ func TestBatchesPreserveForeignKeyCycle(t *testing.T) {
 	}
 }
 
+func TestBatchesOrderReadyColumnsConsistentlyAroundACycle(t *testing.T) {
+	snapshot := New()
+	table := Table{Schema: "app", Name: "orders"}
+	first := Column{Table: table.ObjectID(), Name: "z", Position: 1}
+	middle := Column{Table: table.ObjectID(), Name: "m", Position: 2}
+	last := Column{Table: table.ObjectID(), Name: "a", Position: 3}
+	view := View{Schema: "app", Name: "summary"}
+	for _, object := range []Object{last, first, middle, view, table} {
+		if err := snapshot.Add(object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, column := range []Column{first, middle, last} {
+		if err := snapshot.AddDependency(column.ObjectID(), table.ObjectID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := snapshot.AddDependency(middle.ObjectID(), view.ObjectID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.AddDependency(view.ObjectID(), middle.ObjectID()); err != nil {
+		t.Fatal(err)
+	}
+	want := []Batch{
+		{Objects: []Object{table}},
+		{Objects: []Object{first}},
+		{Objects: []Object{middle, view}, Cyclic: true},
+		{Objects: []Object{last}},
+	}
+	for range 20 {
+		if got := snapshot.Batches(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("batches = %#v, want table, z, (m, summary), a", got)
+		}
+	}
+}
+
 func TestSnapshotRejectsDanglingDependencies(t *testing.T) {
 	snapshot := New()
 	table := Table{Schema: "public", Name: "orders"}

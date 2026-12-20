@@ -543,9 +543,11 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	coordinatedDerivedChanges := coordinatedColumnDerivedChangeIDs(changes, current, desired, choices)
 	appliedReconciliations := make(map[pgschema.ID]bool, len(choices.reconciliation))
 	var dynamicUnsupported []string
-	scheduledChanges := change.Schedule(current, desired, changes)
+	var scheduledChanges []change.Batch
 	if options.UnsortedDump {
 		scheduledChanges = []change.Batch{{Changes: orderUnsortedChanges(changes, options.UnsortedOrder)}}
+	} else {
+		scheduledChanges = change.Schedule(current, desired, changes)
 	}
 	for _, scheduled := range scheduledChanges {
 		if scheduled.Cyclic {
@@ -3023,12 +3025,7 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 		return changes, renames, nil, analysis, nil
 	}
 	filtered := append(unconsumedChanges(changes, consumed), compoundColumnChanges...)
-	sort.Slice(filtered, func(i, j int) bool {
-		if filtered[i].ID.String() == filtered[j].ID.String() {
-			return filtered[i].Kind < filtered[j].Kind
-		}
-		return filtered[i].ID.String() < filtered[j].ID.String()
-	})
+	change.Sort(filtered)
 	return filtered, renames, nil, analysis, nil
 }
 
