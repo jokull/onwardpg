@@ -3949,8 +3949,8 @@ func routineDropCircular(routine pgschema.Routine, current, desired *pgschema.Sn
 	if !droppedRelationDependency {
 		return false
 	}
-	for _, id := range current.IDs() {
-		if id.Kind != pgschema.KindTable || !slices.Contains(current.Dependencies(id), routine.ObjectID()) {
+	for _, id := range current.Dependents(routine.ObjectID()) {
+		if id.Kind != pgschema.KindTable {
 			continue
 		}
 		if _, retained := desired.Object(id); !retained {
@@ -4606,8 +4606,8 @@ func renderRoutineReturnTypeChange(before, after pgschema.Routine, current, desi
 	}
 	var dependents []dependent
 	seen := make(map[pgschema.ID]bool)
-	for _, id := range current.IDs() {
-		if id == before.ObjectID() || !slices.Contains(current.Dependencies(id), before.ObjectID()) {
+	for _, id := range current.Dependents(before.ObjectID()) {
+		if id == before.ObjectID() {
 			continue
 		}
 		object, _ := current.Object(id)
@@ -4627,8 +4627,8 @@ func renderRoutineReturnTypeChange(before, after pgschema.Routine, current, desi
 		dependents = append(dependents, dependent{id: id, before: object, after: next})
 		seen[id] = true
 	}
-	for _, id := range desired.IDs() {
-		if id == after.ObjectID() || !slices.Contains(desired.Dependencies(id), after.ObjectID()) || seen[id] {
+	for _, id := range desired.Dependents(after.ObjectID()) {
+		if id == after.ObjectID() || seen[id] {
 			continue
 		}
 		if object, _ := desired.Object(id); object != nil {
@@ -5913,8 +5913,8 @@ func coordinatedConstraintForeignKeys(before, after pgschema.Constraint, current
 	var foreignKeys []coordinatedForeignKey
 	var consumed []pgschema.ID
 	var unsupported []string
-	for _, id := range current.IDs() {
-		if id == before.ObjectID() || !slices.Contains(current.Dependencies(id), before.ObjectID()) {
+	for _, id := range current.Dependents(before.ObjectID()) {
+		if id == before.ObjectID() {
 			continue
 		}
 		object, exists := current.Object(id)
@@ -6030,8 +6030,8 @@ func hasChangedDependents(current, desired *pgschema.Snapshot, dependency pgsche
 		if snapshot == nil {
 			continue
 		}
-		for _, id := range snapshot.IDs() {
-			if id == dependency || !slices.Contains(snapshot.Dependencies(id), dependency) {
+		for _, id := range snapshot.Dependents(dependency) {
+			if id == dependency {
 				continue
 			}
 			// Any external dependent can prevent DROP CONSTRAINT or observe the
@@ -6240,32 +6240,27 @@ func materializedViewRequiresRebuild(before, after pgschema.View) bool {
 	return !reflect.DeepEqual(before, after)
 }
 
-type dependentViewDepth struct {
-	before pgschema.View
-	after  pgschema.View
-	depth  int
-}
-
 func renderMaterializedViewRebuildClosure(before, after pgschema.View, current, desired *pgschema.Snapshot, options Options) ([]protocol.Statement, []pgschema.ID, []string, error) {
-	dependents, safe := unchangedDependentViewClosure(current, desired, before.ObjectID())
-	if !safe {
-		return nil, nil, []string{"materialized_view_changed_dependent:" + after.ObjectID().String()}, nil
+	root := before.ObjectID()
+	dependents, unsupported := orderedTypedDerivedViews(current, dependentViewsForRoot(current, root), root)
+	if len(unsupported) > 0 {
+		return nil, nil, unsupported, nil
+	}
+	views := []pgschema.View{after}
+	var consumed []pgschema.ID
+	for _, dependent := range dependents {
+		next, ok := desired.Object(dependent.ObjectID())
+		if !ok || !reflect.DeepEqual(dependent, next) {
+			return nil, nil, []string{"materialized_view_changed_dependent:" + after.ObjectID().String()}, nil
+		}
+		views = append(views, dependent)
 	}
 	var statements []protocol.Statement
-	consumed := make([]pgschema.ID, 0, len(dependents))
-	for index := len(dependents) - 1; index >= 0; index-- {
-		dependent := dependents[index]
-		statements = append(statements, withPhase(renderDrop(dependent.before), "contract", "dangerous", "materialized_view_rebuild", "data_loss", "blocking_lock")...)
-		consumed = append(consumed, dependent.before.ObjectID())
+	for i := len(dependents) - 1; i >= 0; i-- {
+		statements = append(statements, withPhase(renderDrop(dependents[i]), "contract", "dangerous", "materialized_view_rebuild", "data_loss", "blocking_lock")...)
+		consumed = append(consumed, dependents[i].ObjectID())
 	}
 	statements = append(statements, withPhase(renderDrop(before), "contract", "dangerous", "materialized_view_rebuild", "data_loss", "blocking_lock")...)
-	views := append([]pgschema.View{after}, func() []pgschema.View {
-		result := make([]pgschema.View, 0, len(dependents))
-		for _, dependent := range dependents {
-			result = append(result, dependent.after)
-		}
-		return result
-	}()...)
 	for _, view := range views {
 		created, _, unsupported, err := renderCreate(view, pgschema.New(), nil, options)
 		if err != nil {
@@ -6290,54 +6285,6 @@ func renderMaterializedViewRebuildClosure(before, after pgschema.View, current, 
 		}
 	}
 	return statements, consumed, nil, nil
-}
-
-func unchangedDependentViewClosure(current, desired *pgschema.Snapshot, base pgschema.ID) ([]dependentViewDepth, bool) {
-	if current == nil || desired == nil {
-		return nil, true
-	}
-	depths := map[pgschema.ID]int{base: 0}
-	dependents := make(map[pgschema.ID]dependentViewDepth)
-	changed := true
-	for changed {
-		changed = false
-		for _, object := range current.Objects() {
-			view, ok := object.(pgschema.View)
-			if !ok || view.ObjectID() == base {
-				continue
-			}
-			depth := 0
-			for _, dependency := range current.Dependencies(view.ObjectID()) {
-				if dependencyDepth, exists := depths[dependency]; exists && dependencyDepth+1 > depth {
-					depth = dependencyDepth + 1
-				}
-			}
-			if depth == 0 {
-				continue
-			}
-			afterObject, exists := desired.Object(view.ObjectID())
-			after, afterIsView := afterObject.(pgschema.View)
-			if !exists || !afterIsView || !reflect.DeepEqual(view, after) {
-				return nil, false
-			}
-			if previous, exists := depths[view.ObjectID()]; !exists || depth > previous {
-				depths[view.ObjectID()] = depth
-				dependents[view.ObjectID()] = dependentViewDepth{before: view, after: after, depth: depth}
-				changed = true
-			}
-		}
-	}
-	result := make([]dependentViewDepth, 0, len(dependents))
-	for _, dependent := range dependents {
-		result = append(result, dependent)
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].depth != result[j].depth {
-			return result[i].depth < result[j].depth
-		}
-		return result[i].before.ObjectID().String() < result[j].before.ObjectID().String()
-	})
-	return result, true
 }
 
 func sameConstraintExceptComment(before, after pgschema.Constraint) bool {
@@ -6688,8 +6635,8 @@ func enumRewriteColumns(snapshot *pgschema.Snapshot, enumID pgschema.ID) (map[pg
 		return columns, nil
 	}
 	var unsupported []string
-	for _, id := range snapshot.IDs() {
-		if id == enumID || !slices.Contains(snapshot.Dependencies(id), enumID) {
+	for _, id := range snapshot.Dependents(enumID) {
+		if id == enumID {
 			continue
 		}
 		object, _ := snapshot.Object(id)
@@ -6708,8 +6655,8 @@ func enumRewriteColumns(snapshot *pgschema.Snapshot, enumID pgschema.ID) (map[pg
 		}
 	}
 	for id := range columns {
-		for _, dependentID := range snapshot.IDs() {
-			if dependentID == id || !slices.Contains(snapshot.Dependencies(dependentID), id) {
+		for _, dependentID := range snapshot.Dependents(id) {
+			if dependentID == id {
 				continue
 			}
 			unsupported = append(unsupported, "enum_rewrite_column_dependent:"+dependentID.String())
@@ -8067,14 +8014,7 @@ func partitionCutoverSQL(current, desired *pgschema.Snapshot, currentTree, desir
 func partitionTypedDependencyClosure(current, desired *pgschema.Snapshot, currentRoot, desiredRoot pgschema.ID, options Options) (string, string) {
 	currentViews := dependentViewsForRoot(current, currentRoot)
 	desiredViews := dependentViewsForRoot(desired, desiredRoot)
-	for id := range currentViews {
-		if object, exists := desired.Object(id); exists {
-			if _, ok := object.(pgschema.View); ok {
-				desiredViews[id] = true
-			}
-		}
-	}
-	desiredViews = dependentViewsForViewSeeds(desired, desiredViews)
+	includeRetainedViews(desired, currentViews, desiredViews)
 	currentOrder, currentUnsupported := orderedTypedDerivedViews(current, currentViews, currentRoot)
 	desiredOrder, desiredUnsupported := orderedTypedDerivedViews(desired, desiredViews, desiredRoot)
 	if len(currentUnsupported) > 0 || len(desiredUnsupported) > 0 {
@@ -8082,14 +8022,14 @@ func partitionTypedDependencyClosure(current, desired *pgschema.Snapshot, curren
 	}
 	var drops, recreates []string
 	for index := len(currentOrder) - 1; index >= 0; index-- {
-		for _, statement := range renderDrop(currentOrder[index].view) {
+		for _, statement := range renderDrop(currentOrder[index]) {
 			drops = append(drops, statement.SQL)
 		}
 	}
 	for _, node := range desiredOrder {
-		statements, _, unsupported, err := renderCreate(node.view, desired, nil, options)
+		statements, _, unsupported, err := renderCreate(node, desired, nil, options)
 		if err != nil || len(unsupported) > 0 {
-			recreates = append(recreates, "-- ONWARDPG TODO: recreate "+node.view.ObjectID().String()+" from its typed desired definition.")
+			recreates = append(recreates, "-- ONWARDPG TODO: recreate "+node.ObjectID().String()+" from its typed desired definition.")
 			continue
 		}
 		for _, statement := range statements {
@@ -8099,11 +8039,11 @@ func partitionTypedDependencyClosure(current, desired *pgschema.Snapshot, curren
 			associated := false
 			switch object := object.(type) {
 			case pgschema.Index:
-				associated = object.Table == node.view.ObjectID()
+				associated = object.Table == node.ObjectID()
 			case pgschema.Trigger:
-				associated = object.Table == node.view.ObjectID()
+				associated = object.Table == node.ObjectID()
 			case pgschema.TablePrivilege:
-				associated = object.Table == node.view.ObjectID()
+				associated = object.Table == node.ObjectID()
 			}
 			if !associated {
 				continue
@@ -8400,14 +8340,9 @@ func preservedValidatedNotNullCheck(current, desired *pgschema.Snapshot, column 
 	return "", false
 }
 
-type typedDerivedView struct {
-	view  pgschema.View
-	depth int
-}
-
 type columnDerivedViewClosure struct {
-	current     []typedDerivedView
-	desired     []typedDerivedView
+	current     []pgschema.View
+	desired     []pgschema.View
 	objectIDs   map[pgschema.ID]bool
 	unsupported []string
 }
@@ -8467,7 +8402,7 @@ func renderColumnDerivedViewClosure(before, after pgschema.Column, current, desi
 	}
 	var drops []protocol.Statement
 	for index := len(closure.current) - 1; index >= 0; index-- {
-		view := closure.current[index].view
+		view := closure.current[index]
 		hazards := []string{"derived_object_rebuild", "blocking_lock"}
 		if view.Materialized {
 			hazards = append(hazards, "materialized_view_rebuild", "stored_data_recomputed")
@@ -8475,8 +8410,7 @@ func renderColumnDerivedViewClosure(before, after pgschema.Column, current, desi
 		drops = append(drops, withPhase(renderDrop(view), protocol.PhaseContract, "review", hazards...)...)
 	}
 	var recreates []protocol.Statement
-	for _, node := range closure.desired {
-		view := node.view
+	for _, view := range closure.desired {
 		created, _, unsupported, err := renderCreate(view, desired, nil, options)
 		if err != nil {
 			return nil, nil, nil, nil, err
@@ -8536,18 +8470,7 @@ func buildColumnDerivedViewClosure(before, after pgschema.Column, current, desir
 	}
 	currentViews := dependentViewsForRoot(current, before.ObjectID())
 	desiredViews := dependentViewsForRoot(desired, after.ObjectID())
-	desiredSeeds := make(map[pgschema.ID]bool)
-	for id := range desiredViews {
-		desiredSeeds[id] = true
-	}
-	for id := range currentViews {
-		if object, exists := desired.Object(id); exists {
-			if _, ok := object.(pgschema.View); ok {
-				desiredSeeds[id] = true
-			}
-		}
-	}
-	desiredViews = dependentViewsForViewSeeds(desired, desiredSeeds)
+	includeRetainedViews(desired, currentViews, desiredViews)
 	closure.current, closure.unsupported = orderedTypedDerivedViews(current, currentViews, after.ObjectID())
 	if len(closure.unsupported) > 0 {
 		return closure
@@ -8561,8 +8484,8 @@ func buildColumnDerivedViewClosure(before, after pgschema.Column, current, desir
 		for _, associated := range derivedRelationSecondaryObjectIDs(current, id) {
 			closure.objectIDs[associated] = true
 		}
-		for _, dependentID := range current.IDs() {
-			if dependentID == id || !slices.Contains(current.Dependencies(dependentID), id) || currentViews[dependentID] {
+		for _, dependentID := range current.Dependents(id) {
+			if dependentID == id || currentViews[dependentID] {
 				continue
 			}
 			object, _ := current.Object(dependentID)
@@ -8591,115 +8514,91 @@ func buildColumnDerivedViewClosure(before, after pgschema.Column, current, desir
 }
 
 func dependentViewsForRoot(snapshot *pgschema.Snapshot, root pgschema.ID) map[pgschema.ID]bool {
-	reached := map[pgschema.ID]bool{root: true}
-	if root.Kind == pgschema.KindColumn {
-		reached[(pgschema.Table{Schema: root.Schema, Name: root.Name}).ObjectID()] = true
-	} else if root.Kind == pgschema.KindTable {
-		for _, object := range snapshot.Objects() {
-			if column, ok := object.(pgschema.Column); ok && column.Table == root {
-				reached[column.ObjectID()] = true
-			}
+	roots := []pgschema.ID{root}
+	switch root.Kind {
+	case pgschema.KindColumn:
+		roots = append(roots, (pgschema.Table{Schema: root.Schema, Name: root.Name}).ObjectID())
+	case pgschema.KindTable:
+		for _, column := range snapshot.Columns(root) {
+			roots = append(roots, column.ObjectID())
 		}
 	}
 	views := make(map[pgschema.ID]bool)
-	changed := true
-	for changed {
-		changed = false
-		for _, object := range snapshot.Objects() {
-			view, ok := object.(pgschema.View)
-			if !ok || views[view.ObjectID()] {
-				continue
-			}
-			for _, dependency := range snapshot.Dependencies(view.ObjectID()) {
-				if reached[dependency] {
-					views[view.ObjectID()] = true
-					reached[view.ObjectID()] = true
-					changed = true
-					break
-				}
-			}
-		}
-	}
+	includeDependentViews(snapshot, views, roots)
 	return views
 }
 
-func dependentViewsForViewSeeds(snapshot *pgschema.Snapshot, seeds map[pgschema.ID]bool) map[pgschema.ID]bool {
-	views := make(map[pgschema.ID]bool, len(seeds))
-	for id := range seeds {
-		views[id] = true
+// A retained view may no longer refer to the root in its new definition.
+// It still has to be recreated with its new dependents.
+func includeRetainedViews(desired *pgschema.Snapshot, current, views map[pgschema.ID]bool) {
+	var added []pgschema.ID
+	for id := range current {
+		if _, exists := desired.Object(id); exists && !views[id] {
+			views[id] = true
+			added = append(added, id)
+		}
 	}
-	changed := true
-	for changed {
-		changed = false
-		for _, object := range snapshot.Objects() {
-			view, ok := object.(pgschema.View)
-			if !ok || views[view.ObjectID()] {
-				continue
-			}
-			for _, dependency := range snapshot.Dependencies(view.ObjectID()) {
-				if views[dependency] {
-					views[view.ObjectID()] = true
-					changed = true
-					break
-				}
+	includeDependentViews(desired, views, added)
+}
+
+func includeDependentViews(snapshot *pgschema.Snapshot, views map[pgschema.ID]bool, queue []pgschema.ID) {
+	for i := 0; i < len(queue); i++ {
+		for _, id := range snapshot.Dependents(queue[i]) {
+			if !views[id] && (id.Kind == pgschema.KindView || id.Kind == pgschema.KindMatView) {
+				views[id] = true
+				queue = append(queue, id)
 			}
 		}
 	}
-	return views
 }
 
-func orderedTypedDerivedViews(snapshot *pgschema.Snapshot, included map[pgschema.ID]bool, root pgschema.ID) ([]typedDerivedView, []string) {
-	depths := make(map[pgschema.ID]int, len(included))
-	remaining := make(map[pgschema.ID]bool, len(included))
+// Walk each edge once per direction. A view becomes ready after its
+// deepest prerequisite, and anything left over belongs to a blocked chain.
+func orderedTypedDerivedViews(snapshot *pgschema.Snapshot, included map[pgschema.ID]bool, root pgschema.ID) ([]pgschema.View, []string) {
+	pending := make(map[pgschema.ID]int, len(included))
+	depth := make(map[pgschema.ID]int, len(included))
+	var ready []pgschema.ID
 	for id := range included {
-		remaining[id] = true
-	}
-	for len(remaining) > 0 {
-		progress := false
-		for _, id := range sortedIDKeys(remaining) {
-			object, exists := snapshot.Object(id)
-			view, ok := object.(pgschema.View)
-			if !exists || !ok {
-				return nil, []string{"derived_view_closure_object:" + id.String()}
+		for _, dependency := range snapshot.Dependencies(id) {
+			if included[dependency] {
+				pending[id]++
 			}
-			depth := 1
-			ready := true
-			for _, dependency := range snapshot.Dependencies(id) {
-				if !included[dependency] {
-					continue
-				}
-				dependencyDepth, resolved := depths[dependency]
-				if !resolved {
-					ready = false
-					break
-				}
-				if dependencyDepth+1 > depth {
-					depth = dependencyDepth + 1
-				}
-			}
-			if !ready {
-				continue
-			}
-			depths[id] = depth
-			delete(remaining, id)
-			progress = true
-			_ = view
 		}
-		if !progress {
-			return nil, []string{"derived_view_dependency_cycle:" + root.String()}
+		if pending[id] == 0 {
+			ready = append(ready, id)
 		}
 	}
-	result := make([]typedDerivedView, 0, len(included))
-	for id, depth := range depths {
-		object, _ := snapshot.Object(id)
-		result = append(result, typedDerivedView{view: object.(pgschema.View), depth: depth})
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].depth != result[j].depth {
-			return result[i].depth < result[j].depth
+	for i := 0; i < len(ready); i++ {
+		id := ready[i]
+		for _, next := range snapshot.Dependents(id) {
+			if included[next] {
+				depth[next] = max(depth[next], depth[id]+1)
+				pending[next]--
+				if pending[next] == 0 {
+					ready = append(ready, next)
+				}
+			}
 		}
-		return result[i].view.ObjectID().String() < result[j].view.ObjectID().String()
+	}
+	if len(ready) != len(included) {
+		return nil, []string{"derived_view_dependency_cycle:" + root.String()}
+	}
+	sort.Slice(ready, func(i, j int) bool {
+		a, b := ready[i], ready[j]
+		if depth[a] != depth[b] {
+			return depth[a] < depth[b]
+		}
+		return a.String() < b.String()
 	})
+	result := make([]pgschema.View, 0, len(ready))
+	for _, id := range ready {
+		object, _ := snapshot.Object(id)
+		view, ok := object.(pgschema.View)
+		if !ok {
+			return nil, []string{"derived_view_closure_object:" + id.String()}
+		}
+		result = append(result, view)
+	}
 	return result, nil
 }
 
@@ -8766,9 +8665,10 @@ func droppingPrimaryKeyForColumn(current, desired *pgschema.Snapshot, column pgs
 	if current == nil || desired == nil {
 		return false
 	}
-	for _, object := range current.Objects() {
+	for _, id := range current.Dependents(column) {
+		object, _ := current.Object(id)
 		constraint, ok := object.(pgschema.Constraint)
-		if !ok || constraint.Type != pgschema.ConstraintPrimary || !slices.Contains(current.Dependencies(constraint.ObjectID()), column) {
+		if !ok || constraint.Type != pgschema.ConstraintPrimary {
 			continue
 		}
 		afterObject, exists := desired.Object(constraint.ObjectID())
@@ -8783,32 +8683,15 @@ func droppingPrimaryKeyForColumn(current, desired *pgschema.Snapshot, column pgs
 func dependentViewAndIndexIDs(current, desired *pgschema.Snapshot, dependency pgschema.ID) []string {
 	views := make(map[pgschema.ID]bool)
 	indexes := make(map[pgschema.ID]bool)
-	wholeRowDependency := pgschema.ID{}
-	if dependency.Kind == pgschema.KindColumn {
-		wholeRowDependency = (pgschema.Table{Schema: dependency.Schema, Name: dependency.Name}).ObjectID()
-	}
 	for _, snapshot := range []*pgschema.Snapshot{current, desired} {
 		if snapshot == nil {
 			continue
 		}
-		changed := true
-		for changed {
-			changed = false
-			for _, id := range snapshot.IDs() {
-				object, exists := snapshot.Object(id)
-				_, ok := object.(pgschema.View)
-				if !exists || !ok || views[id] {
-					continue
-				}
-				for _, candidate := range snapshot.Dependencies(id) {
-					if candidate == dependency || wholeRowDependency.Kind != "" && candidate == wholeRowDependency || views[candidate] {
-						views[id] = true
-						changed = true
-						break
-					}
-				}
-			}
+		roots := append(slices.Collect(maps.Keys(views)), dependency)
+		if dependency.Kind == pgschema.KindColumn {
+			roots = append(roots, (pgschema.Table{Schema: dependency.Schema, Name: dependency.Name}).ObjectID())
 		}
+		includeDependentViews(snapshot, views, roots)
 		for _, id := range snapshot.IDs() {
 			object, exists := snapshot.Object(id)
 			index, ok := object.(pgschema.Index)

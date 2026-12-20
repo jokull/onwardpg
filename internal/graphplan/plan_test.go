@@ -5382,3 +5382,25 @@ func TestBuildDirectRenameBounds(t *testing.T) {
 		}
 	})
 }
+
+func TestMaterializedViewRebuildRejectsCyclicDependents(t *testing.T) {
+	base := pgschema.View{Schema: "app", Name: "base", Definition: "SELECT 1", Materialized: true, Populated: true}
+	next := base
+	next.Definition = "SELECT 2"
+	a := pgschema.View{Schema: "app", Name: "a", Definition: "SELECT * FROM app.b"}
+	b := pgschema.View{Schema: "app", Name: "b", Definition: "SELECT * FROM app.a"}
+	current, desired := snapshotForTest(t, base, a, b), snapshotForTest(t, next, a, b)
+	for _, snapshot := range []*pgschema.Snapshot{current, desired} {
+		for _, edge := range [][2]pgschema.View{{a, base}, {a, b}, {b, a}} {
+			if err := snapshot.AddDependency(edge[0].ObjectID(), edge[1].ObjectID()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	result := buildForTest(t, current, desired, []protocol.Answer{
+		{Kind: "rebuild_materialized_view", Key: base.ObjectID().String(), Value: "rebuild"},
+	}, Options{})
+	if result.Status != protocol.Unsupported || len(result.Statements) != 0 {
+		t.Fatalf("expected a blocked rebuild, got %s, SQL %s", result.Status, joinSQL(result))
+	}
+}
