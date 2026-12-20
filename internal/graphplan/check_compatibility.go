@@ -220,14 +220,10 @@ func renderCheckConstraintAdd(object pgschema.Constraint, name string, forceNotV
 	return "ALTER TABLE " + qualified(object.Table.Schema, object.Table.Name) + " ADD CONSTRAINT " + quote(name) + " " + definition + ";"
 }
 
+// pg_get_constraintdef prints NOT VALID last. Those words can also
+// appear inside a CHECK literal or a quoted identifier.
 func containsNotValid(definition string) bool {
-	words := strings.Fields(strings.ToUpper(definition))
-	for index := 0; index+1 < len(words); index++ {
-		if words[index] == "NOT" && words[index+1] == "VALID" {
-			return true
-		}
-	}
-	return false
+	return strings.HasSuffix(strings.ToUpper(strings.TrimSuffix(strings.TrimSpace(definition), ";")), " NOT VALID")
 }
 
 func checkReplacementName(before, after pgschema.Constraint) string {

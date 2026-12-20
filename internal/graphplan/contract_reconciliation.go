@@ -63,6 +63,8 @@ func reconciliationSpecForChange(item change.Change, current, desired *pgschema.
 		}
 		if before, ok := item.Before.(pgschema.Constraint); ok {
 			switch {
+			case sameConstraintExceptComment(before, after):
+				return reconciliationSpec{}, false
 			case before.Type == pgschema.ConstraintCheck && after.Type == pgschema.ConstraintCheck:
 				if classifyCheckAcceptanceWithSnapshots(before, after, current, desired) == checkAcceptanceWider && before.Validated {
 					return reconciliationSpec{}, false
@@ -343,8 +345,12 @@ func (d decisions) reconcile(plan *protocol.Result, id pgschema.ID, statements [
 	if len(gates) == 0 {
 		return statements
 	}
+	// A coordinated key swap can carry multiple independent transitions.
+	belongs := func(item protocol.Statement) bool {
+		return item.TransitionID == "" || item.TransitionID == decision.Spec.TransitionID
+	}
 	for index := range statements {
-		if restoresContractEnforcement(strings.ToUpper(statements[index].SQL)) {
+		if belongs(statements[index]) && restoresContractEnforcement(enforcementKeywords(statements[index].SQL)) {
 			statements[index].Phase = protocol.PhaseContract
 		}
 	}
@@ -354,13 +360,13 @@ func (d decisions) reconcile(plan *protocol.Result, id pgschema.ID, statements [
 		targetConstraint = "ADD CONSTRAINT " + quote(decision.Spec.DesiredObject.Part)
 	}
 	for index, item := range statements {
-		if item.Phase != protocol.PhaseContract {
+		if item.Phase != protocol.PhaseContract || !belongs(item) {
 			continue
 		}
 		if insertion == -1 {
 			insertion = index
 		}
-		if strings.Contains(item.SQL, "ADD CONSTRAINT") && strings.Contains(item.SQL, "NOT VALID") && (targetConstraint == "" || strings.Contains(item.SQL, targetConstraint)) {
+		if strings.Contains(item.SQL, "ADD CONSTRAINT") && containsNotValid(item.SQL) && (targetConstraint == "" || strings.Contains(item.SQL, targetConstraint)) {
 			insertion = index + 1
 			break
 		}
@@ -396,7 +402,7 @@ func (d decisions) reconcile(plan *protocol.Result, id pgschema.ID, statements [
 	result = append(result, inserted...)
 	result = append(result, statements[insertion:]...)
 	for index := range result {
-		if result[index].Phase != protocol.PhaseContract {
+		if result[index].Phase != protocol.PhaseContract || !belongs(result[index]) {
 			continue
 		}
 		result[index].TransitionID = decision.Spec.TransitionID
@@ -431,8 +437,8 @@ func markContractEnforcementDispositions(result *protocol.Result) []string {
 		if statement.Phase != protocol.PhaseContract {
 			continue
 		}
-		upper := strings.ToUpper(statement.SQL)
-		if strings.Contains(upper, "ADD CONSTRAINT") && strings.Contains(upper, "NOT VALID") {
+		upper := enforcementKeywords(statement.SQL)
+		if strings.Contains(upper, "ADD CONSTRAINT") && containsNotValid(upper) {
 			statement.ContractDisposition = "write_fence"
 			continue
 		}
@@ -472,7 +478,7 @@ func markContractEnforcementDispositions(result *protocol.Result) []string {
 		if statement.ContractDisposition == "" && strings.Contains(upper, " USING INDEX ") {
 			statement.ContractDisposition = "catalog_proven_index"
 		}
-		if statement.ContractDisposition == "" && strings.HasPrefix(strings.TrimSpace(upper), "CREATE UNIQUE INDEX CONCURRENTLY \"ONWARDPG_TMPIDX_") {
+		if statement.ContractDisposition == "" && strings.HasPrefix(statement.SQL, "CREATE UNIQUE INDEX CONCURRENTLY \"onwardpg_tmpidx_") {
 			// Reserved replacement indexes are built while the old unique or
 			// primary constraint is still live. PostgreSQL's existing
 			// enforcement proves their input duplicate-free.
@@ -486,6 +492,22 @@ func markContractEnforcementDispositions(result *protocol.Result) []string {
 		}
 	}
 	return unsupported
+}
+
+// A quoted name, CHECK literal or assertion body cannot restore enforcement.
+func enforcementKeywords(sql string) string {
+	var out strings.Builder
+	out.Grow(len(sql))
+	for i := 0; i < len(sql); {
+		if end := skipSQLProtectedText(sql, i); end > i {
+			out.WriteByte(' ')
+			i = end
+			continue
+		}
+		out.WriteByte(sql[i])
+		i++
+	}
+	return strings.ToUpper(out.String())
 }
 
 func restoresContractEnforcement(upperSQL string) bool {

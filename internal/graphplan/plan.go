@@ -5602,60 +5602,55 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 		if constraintUsesMatchPartial(next) {
 			return nil, nil, []string{"foreign_key_match_partial:" + next.ObjectID().String()}, nil
 		}
-		beforeNoComment, nextNoComment := before, next
-		beforeNoComment.Comment, nextNoComment.Comment = nil, nil
-		if constraintsEqualIgnoringValidation(beforeNoComment, nextNoComment) && before.Validated != next.Validated {
-			if next.Validated {
-				sql := "ALTER TABLE " + qualified(next.Table.Schema, next.Table.Name) + " VALIDATE CONSTRAINT " + quote(next.Name) + ";"
-				return []protocol.Statement{statement(sql, "expand", "review", true, "table_scan", "share_update_exclusive_lock")}, nil, nil, nil
-			}
-			// PostgreSQL cannot mark a validated constraint NOT VALID in place.
-			// Let the ordinary structural-difference path below rebuild it with
-			// the desired NOT VALID definition.
+		if sameConstraintExceptComment(before, next) {
+			return renderConstraintComment(next, before.Comment, next.Comment), nil, nil, nil
 		}
-		if !reflect.DeepEqual(beforeNoComment, nextNoComment) {
-			if before.Type != next.Type {
-				return renderUnknownConstraintKindReplacement(before, next, current)
-			}
-			if before.Type == pgschema.ConstraintCheck && next.Type == pgschema.ConstraintCheck {
-				statements, unsupported := renderCheckConstraintReplacement(before, next, current, desired)
-				if len(unsupported) > 0 {
-					return nil, nil, unsupported, nil
-				}
-				return statements, nil, nil, nil
-			}
-			if before.Type == pgschema.ConstraintForeign && next.Type == pgschema.ConstraintForeign {
-				return renderForeignKeyAcceptanceReplacement(before, next, desired), nil, nil, nil
-			}
-			if uniqueConstraintAcceptanceWider(before, next, current, desired) {
-				return renderRelaxedUniqueConstraintReplacement(before, next, current, desired, options)
-			}
-			if before.Type == next.Type && (before.Type == pgschema.ConstraintUnique || before.Type == pgschema.ConstraintPrimary) &&
-				!uniqueConstraintAcceptanceWider(next, before, desired, current) {
-				return renderUnknownKeyConstraintReplacement(before, next, current, desired, options)
-			}
-			if before.Type == pgschema.ConstraintExclusion && next.Type == pgschema.ConstraintExclusion {
-				return renderUnknownExclusionConstraintReplacement(before, next, current)
-			}
-			if options.ConcurrentIndexes && (before.Type == pgschema.ConstraintPrimary || before.Type == pgschema.ConstraintUnique) && (next.Type == pgschema.ConstraintPrimary || next.Type == pgschema.ConstraintUnique) {
-				statements, consumed, unsupported, err := renderContinuousConstraintReplacement(before, next, current, desired)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				if len(unsupported) == 0 {
-					return statements, consumed, nil, nil
-				}
+		// Removing validation requires a rebuild. Adding it can be done in place.
+		if !before.Validated && next.Validated && constraintsEqualIgnoringValidation(before, next) {
+			sql := "ALTER TABLE " + qualified(next.Table.Schema, next.Table.Name) + " VALIDATE CONSTRAINT " + quote(next.Name) + ";"
+			statements := []protocol.Statement{statement(sql, "expand", "review", true, "table_scan", "share_update_exclusive_lock")}
+			return append(statements, renderConstraintComment(next, before.Comment, next.Comment)...), nil, nil, nil
+		}
+		if before.Type != next.Type {
+			return renderUnknownConstraintKindReplacement(before, next, current)
+		}
+		if before.Type == pgschema.ConstraintCheck && next.Type == pgschema.ConstraintCheck {
+			statements, unsupported := renderCheckConstraintReplacement(before, next, current, desired)
+			if len(unsupported) > 0 {
 				return nil, nil, unsupported, nil
-			}
-			drop := withPhase(renderDrop(before), "contract", "review", "constraint_rebuild", "blocking_lock")
-			add := withPhase(renderConstraintCreate(next), "contract", "review", "constraint_rebuild")
-			statements := append(drop, add...)
-			if next.Comment != nil {
-				statements = append(statements, statement("COMMENT ON CONSTRAINT "+quote(next.Name)+" ON "+qualified(next.Table.Schema, next.Table.Name)+" IS "+literal(*next.Comment)+";", "contract", "safe", true, "constraint_rebuild"))
 			}
 			return statements, nil, nil, nil
 		}
-		return renderConstraintComment(next, before.Comment, next.Comment), nil, nil, nil
+		if before.Type == pgschema.ConstraintForeign && next.Type == pgschema.ConstraintForeign {
+			return renderForeignKeyAcceptanceReplacement(before, next, desired), nil, nil, nil
+		}
+		if uniqueConstraintAcceptanceWider(before, next, current, desired) {
+			return renderRelaxedUniqueConstraintReplacement(before, next, current, desired, options)
+		}
+		if before.Type == next.Type && (before.Type == pgschema.ConstraintUnique || before.Type == pgschema.ConstraintPrimary) &&
+			!uniqueConstraintAcceptanceWider(next, before, desired, current) {
+			return renderUnknownKeyConstraintReplacement(before, next, current, desired, options)
+		}
+		if before.Type == pgschema.ConstraintExclusion && next.Type == pgschema.ConstraintExclusion {
+			return renderUnknownExclusionConstraintReplacement(before, next, current)
+		}
+		if options.ConcurrentIndexes && (before.Type == pgschema.ConstraintPrimary || before.Type == pgschema.ConstraintUnique) && (next.Type == pgschema.ConstraintPrimary || next.Type == pgschema.ConstraintUnique) {
+			statements, consumed, unsupported, err := renderContinuousConstraintReplacement(before, next, current, desired)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if len(unsupported) == 0 {
+				return statements, consumed, nil, nil
+			}
+			return nil, nil, unsupported, nil
+		}
+		drop := withPhase(renderDrop(before), "contract", "review", "constraint_rebuild", "blocking_lock")
+		add := withPhase(renderConstraintCreate(next), "contract", "review", "constraint_rebuild")
+		statements := append(drop, add...)
+		if next.Comment != nil {
+			statements = append(statements, statement("COMMENT ON CONSTRAINT "+quote(next.Name)+" ON "+qualified(next.Table.Schema, next.Table.Name)+" IS "+literal(*next.Comment)+";", "contract", "safe", true, "constraint_rebuild"))
+		}
+		return statements, nil, nil, nil
 	default:
 		return nil, nil, []string{"modify:" + after.ObjectID().String()}, nil
 	}
@@ -5802,7 +5797,9 @@ func renderContinuousConstraintReplacement(before, after pgschema.Constraint, cu
 		statements = append(statements, renderCoordinatedReplicaIdentityDefault(replicaIdentity.before.Table))
 	}
 	for _, foreignKey := range foreignKeys {
-		statements = append(statements, renderCoordinatedForeignKeyDrop(foreignKey.before))
+		drop := renderCoordinatedForeignKeyDrop(foreignKey.before)
+		drop.TransitionID = foreignKey.transitionID
+		statements = append(statements, drop)
 	}
 	statements = append(statements,
 		withTimeoutGuidance(statement(dropSQL, "contract", "review", true, "continuous_constraint_replacement", "brief_constraint_swap", "access_exclusive_lock"), 30000, 3000),
@@ -5822,7 +5819,11 @@ func renderContinuousConstraintReplacement(before, after pgschema.Constraint, cu
 		if foreignKey.after == nil {
 			continue
 		}
-		statements = append(statements, renderCoordinatedForeignKeyAdd(*foreignKey.after)...)
+		add := renderCoordinatedForeignKeyAdd(*foreignKey.after)
+		for i := range add {
+			add[i].TransitionID = foreignKey.transitionID
+		}
+		statements = append(statements, add...)
 	}
 	if contractStart < len(statements) {
 		statements[contractStart].BatchBoundaryBefore = true
@@ -5844,8 +5845,9 @@ func backingIndexForConstraint(snapshot *pgschema.Snapshot, constraint pgschema.
 }
 
 type coordinatedForeignKey struct {
-	before pgschema.Constraint
-	after  *pgschema.Constraint
+	before       pgschema.Constraint
+	after        *pgschema.Constraint
+	transitionID string
 }
 
 type coordinatedReplicaIdentity struct {
@@ -5911,6 +5913,9 @@ func coordinatedConstraintForeignKeys(before, after pgschema.Constraint, current
 				continue
 			}
 			entry.after = &afterConstraint
+			if afterConstraint.Validated && !sameConstraintExceptComment(constraint, afterConstraint) {
+				entry.transitionID = id.String()
+			}
 		}
 		foreignKeys = append(foreignKeys, entry)
 		consumed = append(consumed, id)
@@ -5935,7 +5940,8 @@ func coordinatedConstraintChangeIDs(changes []change.Change, current, desired *p
 		after, afterOK := item.After.(pgschema.Constraint)
 		if !beforeOK || !afterOK || before.Parent != nil || after.Parent != nil ||
 			(before.Type != pgschema.ConstraintPrimary && before.Type != pgschema.ConstraintUnique) ||
-			(after.Type != pgschema.ConstraintPrimary && after.Type != pgschema.ConstraintUnique) {
+			(after.Type != pgschema.ConstraintPrimary && after.Type != pgschema.ConstraintUnique) ||
+			sameConstraintExceptComment(before, after) {
 			continue
 		}
 		foreignKeys, _, unsupported := coordinatedConstraintForeignKeys(before, after, current, desired)
@@ -6310,11 +6316,16 @@ func unchangedDependentViewClosure(current, desired *pgschema.Snapshot, base pgs
 	return result, true
 }
 
+func sameConstraintExceptComment(before, after pgschema.Constraint) bool {
+	before.Comment, after.Comment = nil, nil
+	return reflect.DeepEqual(before, after)
+}
+
 func constraintsEqualIgnoringValidation(before, after pgschema.Constraint) bool {
 	before.Validated, after.Validated = false, false
-	before.Definition = strings.ReplaceAll(before.Definition, " NOT VALID", "")
-	after.Definition = strings.ReplaceAll(after.Definition, " NOT VALID", "")
-	return reflect.DeepEqual(before, after)
+	before.Definition = strings.TrimSuffix(before.Definition, " NOT VALID")
+	after.Definition = strings.TrimSuffix(after.Definition, " NOT VALID")
+	return sameConstraintExceptComment(before, after)
 }
 
 func renderDomainConstraintAdd(domain pgschema.Domain, constraint pgschema.DomainConstraint) (string, string) {

@@ -427,3 +427,31 @@ func TestUniqueKeyImpliedByPrimaryKeyNeedsNoGate(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildConstraintCommentsDoNotRequireDataDecisions(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	for _, kind := range []pgschema.ConstraintType{pgschema.ConstraintCheck, pgschema.ConstraintForeign, pgschema.ConstraintPrimary} {
+		before := pgschema.Constraint{Table: table.ObjectID(), Name: "rule", Type: kind, Validated: true}
+		after := before
+		after.Comment = stringPointer("only a comment")
+		result := buildForTest(t, snapshotForTest(t, table, before), snapshotForTest(t, table, after), nil, Options{})
+		if result.Status != protocol.Planned || len(result.ContractGates) != 0 || len(result.Statements) != 1 || result.Statements[0].SQL != `COMMENT ON CONSTRAINT "rule" ON "app"."orders" IS 'only a comment';` {
+			t.Errorf("%s comment should stand alone: %s, %s", kind, result.Status, joinSQL(result))
+		}
+	}
+}
+
+func TestBuildConstraintStagesValidationEvenWithClauseWordsInALiteral(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	column := pgschema.Column{Table: table.ObjectID(), Name: "status", Type: "text"}
+	expression := "status <> 'x NOT VALID y NOT ENFORCED z VALIDATE CONSTRAINT'"
+	check := pgschema.Constraint{Table: table.ObjectID(), Name: "rule", Type: pgschema.ConstraintCheck, Validated: true,
+		Definition: "CHECK (" + expression + ")", CheckExpression: expression}
+	result := buildForTest(t, snapshotForTest(t, table, column), snapshotForTest(t, table, column, check),
+		[]protocol.Answer{{Kind: "reconcile_contract", Key: check.ObjectID().String(), Value: "assert_only"}}, Options{})
+	if result.Status != protocol.Planned || len(result.Statements) != 3 || !strings.HasSuffix(result.Statements[0].SQL, check.Definition+" NOT VALID;") ||
+		result.Statements[0].ContractDisposition != "write_fence" || !strings.HasPrefix(result.Statements[1].SQL, "DO ") ||
+		result.Statements[2].ContractDisposition != "gated_restoration" {
+		t.Fatalf("expected fence, assertion and gated validation, got %s %v: %s", result.Status, result.Unsupported, joinSQL(result))
+	}
+}
