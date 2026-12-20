@@ -943,7 +943,7 @@ func buildPlan(current, desired *pgschema.Snapshot, input Input, selected *histo
 		if err != nil {
 			return protocol.Result{}, nil, nil, nil, nil, err
 		}
-		if _, err := semantichint.ApplyIdentityHints(current, desired, previousHints, &plannerOptions); err != nil {
+		if err := semantichint.ApplyIdentityHints(current, desired, previousHints, &plannerOptions); err != nil {
 			return protocol.Result{}, nil, nil, nil, nil, err
 		}
 		data, hasAnswers = selected.Artifact.Files["answers.json"]
@@ -988,35 +988,29 @@ func buildWithSemanticHints(current, desired *pgschema.Snapshot, plan protocol.R
 		known[key] = true
 		allHints = append(allHints, hint)
 	}
-	identityUsed, err := semantichint.ApplyIdentityHints(current, desired, allHints, &options)
-	if err != nil {
+	if err := semantichint.ApplyIdentityHints(current, desired, allHints, &options); err != nil {
 		return protocol.Result{}, nil, nil, nil, nil, err
 	}
-	if len(identityUsed) > 0 {
-		// Identity changes candidacy itself, so rebuild the initial question set
-		// before trying to bind ordinary semantic answers.
+	if len(options.IdentityHints) > 0 {
+		// A fresh set of candidates must earn fresh receipts.
+		var err error
 		plan, err = graphplan.Build(current, desired, protocol.Answers{}, options)
 		if err != nil {
 			return protocol.Result{}, nil, nil, nil, nil, err
 		}
-		rebind, receipt, questions = nil, nil, append([]protocol.Question(nil), plan.Questions...)
+		rebind, receipt, questions = nil, nil, nil
 	}
-	used := make(map[int]bool, len(allHints))
-	for index := range previous {
-		used[index] = true
-	}
-	for index := range identityUsed {
-		used[index] = true
-	}
+	carried := 0
 	answers := protocol.Answers{
 		CurrentFingerprint: plan.CurrentFingerprint, DesiredFingerprint: plan.DesiredFingerprint,
 	}
 	if receipt != nil {
+		carried = len(previous)
 		answers = *receipt
 		answers.Answers = append([]protocol.Answer(nil), receipt.Answers...)
 	}
 	resolution := semantichint.Resolution{Result: plan, Answers: answers, Questions: questions}
-	resolved, err := resolution.Continue(current, desired, allHints, used, options)
+	resolved, err := resolution.Continue(current, desired, allHints, carried, options)
 	if err != nil {
 		return protocol.Result{}, nil, nil, nil, nil, err
 	}

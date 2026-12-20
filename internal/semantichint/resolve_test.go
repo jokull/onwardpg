@@ -245,3 +245,24 @@ func TestResolveDefersBackfillWhenTwoRenamesCompeteForOneTarget(t *testing.T) {
 		t.Fatalf("expected a reachable backfill with the rename still undecided, got %#v", resolution)
 	}
 }
+
+func TestResolveRejectsIdentityAssertionsWithoutARename(t *testing.T) {
+	snapshot := pgschema.New()
+	a, b := pgschema.Table{Schema: "app", Name: "a"}, pgschema.Table{Schema: "app", Name: "b"}
+	for _, obj := range []pgschema.Object{a, b,
+		pgschema.Column{Table: a.ObjectID(), Name: "code", Type: "text"},
+		pgschema.Column{Table: a.ObjectID(), Name: "id", Type: "bigint"},
+	} {
+		if err := snapshot.Add(obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, hint := range []protocol.Hint{
+		{Kind: "identity", Object: "table", From: []string{"app", "a"}, To: []string{"app", "b"}},
+		{Kind: "rename", Object: "column", From: []string{"app", "a", "code"}, To: []string{"app", "a", "id"}},
+	} {
+		if _, err := Resolve(snapshot, snapshot, []protocol.Hint{hint}, graphplan.Options{}); err == nil || !strings.Contains(err.Error(), "unused semantic hints") {
+			t.Errorf("assertion between retained %ss must be unused, got %v", hint.Object, err)
+		}
+	}
+}

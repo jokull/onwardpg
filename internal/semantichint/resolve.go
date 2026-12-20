@@ -28,8 +28,7 @@ func Resolve(current, desired *pgschema.Snapshot, hints []protocol.Hint, options
 	if err := protocol.ValidateHints(hints); err != nil {
 		return Resolution{}, err
 	}
-	identityUsed, err := ApplyIdentityHints(current, desired, hints, &options)
-	if err != nil {
+	if err := ApplyIdentityHints(current, desired, hints, &options); err != nil {
 		return Resolution{}, err
 	}
 	result, err := graphplan.Build(current, desired, protocol.Answers{}, options)
@@ -39,12 +38,16 @@ func Resolve(current, desired *pgschema.Snapshot, hints []protocol.Hint, options
 	resolution := Resolution{Result: result, Answers: protocol.Answers{
 		CurrentFingerprint: result.CurrentFingerprint, DesiredFingerprint: result.DesiredFingerprint,
 	}}
-	return resolution.Continue(current, desired, hints, identityUsed, options)
+	return resolution.Continue(current, desired, hints, 0, options)
 }
 
 // Continue resolves hints from a fresh plan or one with answers carried
 // across a restack. Only explore later choices consistent with those answers.
-func (r Resolution) Continue(current, desired *pgschema.Snapshot, hints []protocol.Hint, used map[int]bool, options graphplan.Options) (Resolution, error) {
+func (r Resolution) Continue(current, desired *pgschema.Snapshot, hints []protocol.Hint, carried int, options graphplan.Options) (Resolution, error) {
+	used := make(map[int]bool, len(hints))
+	for index := range carried {
+		used[index] = true
+	}
 	for iteration := 0; r.Result.Status == protocol.NeedsInput; iteration++ {
 		if iteration > len(hints)*2+1 {
 			return Resolution{}, fmt.Errorf("semantic hint planning did not converge")
@@ -166,12 +169,9 @@ func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, an
 	return false, nil
 }
 
-// ApplyIdentityHints validates the source and desired endpoints of explicit
-// identity assertions before they influence graph rename candidacy. It returns
-// the consumed hint indices so every accepted assertion remains receipted and
-// unused assertions still fail planning.
-func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, options *graphplan.Options) (map[int]bool, error) {
-	used := make(map[int]bool)
+// ApplyIdentityHints widens the candidates. Only a matching planner
+// question can consume an assertion and put it in the receipt.
+func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, options *graphplan.Options) error {
 	for index, hint := range hints {
 		if hint.Kind == "rename" && hint.Object == "column" {
 			from := pgschema.Column{Table: pgschema.Table{Schema: hint.From[0], Name: hint.From[1]}.ObjectID(), Name: hint.From[2]}.ObjectID()
@@ -181,10 +181,10 @@ func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hi
 			fromColumn, fromIsColumn := fromObject.(pgschema.Column)
 			toColumn, toIsColumn := toObject.(pgschema.Column)
 			if !fromOK || !fromIsColumn {
-				return nil, fmt.Errorf("column rename hint %d source %s is absent from the current schema", index+1, from)
+				return fmt.Errorf("column rename hint %d source %s is absent from the current schema", index+1, from)
 			}
 			if !toOK || !toIsColumn {
-				return nil, fmt.Errorf("column rename hint %d target %s is absent from the desired schema", index+1, to)
+				return fmt.Errorf("column rename hint %d target %s is absent from the desired schema", index+1, to)
 			}
 			if fromColumn.Table != toColumn.Table {
 				// Cross-table movement is not column identity. Leave the hint for
@@ -199,27 +199,25 @@ func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hi
 				continue
 			}
 			options.IdentityHints = append(options.IdentityHints, hint)
-			used[index] = true
 			continue
 		}
 		if hint.Kind != "identity" {
 			continue
 		}
 		if hint.Object != "table" {
-			return nil, fmt.Errorf("identity hint %d has unsupported object %q", index+1, hint.Object)
+			return fmt.Errorf("identity hint %d has unsupported object %q", index+1, hint.Object)
 		}
 		from := pgschema.Table{Schema: hint.From[0], Name: hint.From[1]}.ObjectID()
 		to := pgschema.Table{Schema: hint.To[0], Name: hint.To[1]}.ObjectID()
 		if _, ok := current.Object(from); !ok {
-			return nil, fmt.Errorf("identity hint %d source %s is absent from the current schema", index+1, from)
+			return fmt.Errorf("identity hint %d source %s is absent from the current schema", index+1, from)
 		}
 		if _, ok := desired.Object(to); !ok {
-			return nil, fmt.Errorf("identity hint %d target %s is absent from the desired schema", index+1, to)
+			return fmt.Errorf("identity hint %d target %s is absent from the desired schema", index+1, to)
 		}
 		options.IdentityHints = append(options.IdentityHints, hint)
-		used[index] = true
 	}
-	return used, nil
+	return nil
 }
 
 // Unneeded reports whether a drop hint names an index that the plan removes
