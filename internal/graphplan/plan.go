@@ -222,7 +222,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 			}
 		}
 	}
-	if err := validateSchemaQualifier(current, desired, changes, options.SchemaQualifier); err != nil {
+	sourceSchema, err := schemaForQualifier(current, desired, changes, options.SchemaQualifier)
+	if err != nil {
 		return protocol.Result{}, err
 	}
 	beforeDefaultNormalization := len(changes)
@@ -665,8 +666,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	sort.Slice(result.Reconciliations, func(i, j int) bool {
 		return result.Reconciliations[i].TransitionID < result.Reconciliations[j].TransitionID
 	})
-	if options.SchemaQualifier != nil {
-		applySchemaQualifier(&result, schemaNamesForChanges(current, desired, changes), *options.SchemaQualifier)
+	if options.SchemaQualifier != nil && sourceSchema != "" {
+		applySchemaQualifier(&result, sourceSchema, *options.SchemaQualifier)
 	}
 	if options.UnsortedDump {
 		markUnsortedDump(&result)
@@ -875,176 +876,6 @@ func orderUnsortedChanges(changes []change.Change, order []pgschema.ID) []change
 		}
 	}
 	return ordered
-}
-
-// validateSchemaQualifier implements the bounded equivalent of Atlas's
-// schema-scoped planning guard. Rendering every relation into another schema
-// is only sound when the mutation and all of its typed dependencies are
-// confined to one schema. Schema DDL itself cannot be made safe by a name
-// qualifier and is rejected.
-func validateSchemaQualifier(current, desired *pgschema.Snapshot, changes []change.Change, qualifier *string) error {
-	if qualifier == nil {
-		return nil
-	}
-	for _, item := range changes {
-		if item.ID.Kind == pgschema.KindSchema {
-			return fmt.Errorf("schema-scoped planning does not allow schema changes (%s)", item.ID.String())
-		}
-	}
-	names := schemaNamesForChanges(current, desired, changes)
-	if len(names) > 1 {
-		ordered := make([]string, 0, len(names))
-		for name := range names {
-			ordered = append(ordered, name)
-		}
-		sort.Strings(ordered)
-		return fmt.Errorf("found %d schemas when migration plan is scoped to one: %q", len(ordered), ordered)
-	}
-	return nil
-}
-
-// schemaNamesForChanges returns the schema names of changed graph nodes and
-// their transitive typed dependencies. Following graph edges (rather than
-// parsing SQL definitions) catches cross-schema enums, referenced tables, and
-// sequences before a qualifier could accidentally redirect them.
-func schemaNamesForChanges(current, desired *pgschema.Snapshot, changes []change.Change) map[string]bool {
-	names := make(map[string]bool)
-	seen := make(map[pgschema.ID]bool)
-	var visit func(*pgschema.Snapshot, pgschema.ID)
-	visit = func(snapshot *pgschema.Snapshot, id pgschema.ID) {
-		key := id
-		// A node can occur in both snapshots. Include its dependencies from both;
-		// marking before recursion is only an optimization, not a semantic choice.
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		if id.Schema != "" {
-			names[id.Schema] = true
-		}
-		for _, dependency := range snapshot.Dependencies(id) {
-			visit(snapshot, dependency)
-		}
-	}
-	for _, item := range changes {
-		// Do not use a shared seen map across snapshots here: an identical ID can
-		// have a desired-only dependency (for example, a newly referenced type).
-		visit(current, item.ID)
-		seen = make(map[pgschema.ID]bool)
-		visit(desired, item.ID)
-		seen = make(map[pgschema.ID]bool)
-	}
-	return names
-}
-
-// applySchemaQualifier rewrites only SQL identifier tokens, never arbitrary
-// comment/default string literals. renderers intentionally quote object names,
-// which lets this small lexer replace qualified identifiers without trying to
-// parse PostgreSQL expressions. Bare schema prefixes are handled as well for
-// catalog type names such as app.status.
-func applySchemaQualifier(result *protocol.Result, schemas map[string]bool, qualifier string) {
-	for i := range result.Statements {
-		result.Statements[i].SQL = qualifySQL(result.Statements[i].SQL, schemas, qualifier)
-	}
-	for i := range result.ContractGates {
-		if result.ContractGates[i].BooleanSQL != "" {
-			result.ContractGates[i].BooleanSQL = qualifySQL(result.ContractGates[i].BooleanSQL, schemas, qualifier)
-		}
-	}
-	for i := range result.Reconciliations {
-		if result.Reconciliations[i].Work == nil {
-			continue
-		}
-		work := *result.Reconciliations[i].Work
-		for index := range work.Statements {
-			work.Statements[index] = qualifySQL(work.Statements[index], schemas, qualifier)
-		}
-		for index := range work.VerificationSQL {
-			work.VerificationSQL[index] = qualifySQL(work.VerificationSQL[index], schemas, qualifier)
-		}
-		result.Reconciliations[i].Work = &work
-	}
-}
-
-func qualifySQL(sql string, schemas map[string]bool, qualifier string) string {
-	var out strings.Builder
-	for i := 0; i < len(sql); {
-		if sql[i] == '\'' {
-			start := i
-			i++
-			for i < len(sql) {
-				if sql[i] == '\'' {
-					i++
-					if i < len(sql) && sql[i] == '\'' { // escaped quote
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			out.WriteString(sql[start:i])
-			continue
-		}
-		if sql[i] == '"' {
-			name, end, ok := readQuotedIdentifier(sql, i)
-			if ok && end < len(sql) && sql[end] == '.' {
-				if _, next, nextOK := readQuotedIdentifier(sql, end+1); nextOK && schemas[name] {
-					if qualifier != "" {
-						out.WriteString(quote(qualifier))
-						out.WriteByte('.')
-					}
-					out.WriteString(sql[end+1 : next])
-					i = next
-					continue
-				}
-			}
-		}
-		// Catalog formatted types commonly use an unquoted schema prefix. This
-		// branch is intentionally restricted to identifier boundaries.
-		if isIdentifierStart(sql[i]) {
-			start := i
-			i++
-			for i < len(sql) && isIdentifierPart(sql[i]) {
-				i++
-			}
-			name := sql[start:i]
-			if schemas[name] && i < len(sql) && sql[i] == '.' && i+1 < len(sql) && (isIdentifierStart(sql[i+1]) || sql[i+1] == '"') {
-				if qualifier != "" {
-					out.WriteString(quote(qualifier))
-					out.WriteByte('.')
-				}
-				// Do not consume the object identifier; it may be quoted.
-				i++
-				continue
-			}
-			out.WriteString(sql[start:i])
-			continue
-		}
-		out.WriteByte(sql[i])
-		i++
-	}
-	return out.String()
-}
-
-func readQuotedIdentifier(sql string, start int) (string, int, bool) {
-	if start >= len(sql) || sql[start] != '"' {
-		return "", start, false
-	}
-	var name strings.Builder
-	for i := start + 1; i < len(sql); i++ {
-		if sql[i] != '"' {
-			name.WriteByte(sql[i])
-			continue
-		}
-		if i+1 < len(sql) && sql[i+1] == '"' {
-			name.WriteByte('"')
-			i++
-			continue
-		}
-		return name.String(), i + 1, true
-	}
-	return "", start, false
 }
 
 func isIndexNamespaceCollisionCreate(item change.Change, changes []change.Change) bool {
@@ -1995,63 +1826,18 @@ func renameIdentifierTokens(value string, renames map[string]string) string {
 		return value
 	}
 	var result strings.Builder
+	result.Grow(len(value))
 	for i := 0; i < len(value); {
-		if value[i] == '\'' {
-			start := i
-			i++
-			for i < len(value) {
-				if value[i] == '\'' {
-					i++
-					if i < len(value) && value[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
+		name, next, identifier := nextSQLToken(value, i)
+		if to, renamed := renames[name]; identifier && renamed && !notColumnReferencePosition(value, i, next) {
+			if value[i] == '"' {
+				to = quote(to)
 			}
-			result.WriteString(value[start:i])
-			continue
+			result.WriteString(to)
+		} else {
+			result.WriteString(value[i:next])
 		}
-		if value[i] == '"' {
-			start := i
-			i++
-			var identifier strings.Builder
-			for i < len(value) {
-				if value[i] == '"' {
-					i++
-					if i < len(value) && value[i] == '"' {
-						identifier.WriteByte('"')
-						i++
-						continue
-					}
-					break
-				}
-				identifier.WriteByte(value[i])
-				i++
-			}
-			if to, renamed := renames[identifier.String()]; renamed && !notColumnReferencePosition(value, start, i) {
-				result.WriteString(quote(to))
-			} else {
-				result.WriteString(value[start:i])
-			}
-			continue
-		}
-		if isIdentifierStart(value[i]) {
-			start := i
-			i++
-			for i < len(value) && isIdentifierPart(value[i]) {
-				i++
-			}
-			if to, renamed := renames[value[start:i]]; renamed && !notColumnReferencePosition(value, start, i) {
-				result.WriteString(to)
-			} else {
-				result.WriteString(value[start:i])
-			}
-			continue
-		}
-		result.WriteByte(value[i])
-		i++
+		i = next
 	}
 	return result.String()
 }
@@ -2086,30 +1872,29 @@ func renderColumnRename(rename renameColumn, strategy string, work protocol.Manu
 	oldColumn, newColumn := quote(rename.from.Name), quote(rename.to.Name)
 	functionName, triggerName := columnBridgeNames(rename.from, rename.to)
 	function := qualified(rename.from.Table.Schema, functionName)
-	conflict := literal("onwardpg column bridge conflict on " + rename.from.Table.Schema + "." + rename.from.Table.Name + ": " + rename.from.Name + " and " + rename.to.Name + " differ")
+	conflict := raiseMessage("onwardpg column bridge conflict on " + rename.from.Table.Schema + "." + rename.from.Table.Name + ": " + rename.from.Name + " and " + rename.to.Name + " differ")
 	shadow := rename.to
 	shadow.NotNull = false
 	shadow.Default, shadow.Identity, shadow.Serial, shadow.Generated, shadow.Comment = nil, nil, nil, nil, nil
-	functionSQL := "CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS $onwardpg$\n" +
-		"BEGIN\n" +
-		"  IF TG_OP = 'INSERT' THEN\n" +
-		"    IF NEW." + oldColumn + " IS NULL THEN\n" +
-		"      NEW." + oldColumn + " := NEW." + newColumn + ";\n" +
-		"    ELSIF NEW." + newColumn + " IS NULL THEN\n" +
-		"      NEW." + newColumn + " := NEW." + oldColumn + ";\n" +
-		"    ELSIF NEW." + oldColumn + " IS DISTINCT FROM NEW." + newColumn + " THEN\n" +
-		"      RAISE EXCEPTION " + conflict + " USING ERRCODE = '23514';\n" +
-		"    END IF;\n" +
-		"  ELSIF NEW." + oldColumn + " IS DISTINCT FROM OLD." + oldColumn + " AND NEW." + newColumn + " IS NOT DISTINCT FROM OLD." + newColumn + " THEN\n" +
-		"    NEW." + newColumn + " := NEW." + oldColumn + ";\n" +
-		"  ELSIF NEW." + newColumn + " IS DISTINCT FROM OLD." + newColumn + " AND NEW." + oldColumn + " IS NOT DISTINCT FROM OLD." + oldColumn + " THEN\n" +
-		"    NEW." + oldColumn + " := NEW." + newColumn + ";\n" +
-		"  ELSIF NEW." + oldColumn + " IS DISTINCT FROM OLD." + oldColumn + " AND NEW." + newColumn + " IS DISTINCT FROM OLD." + newColumn + " AND NEW." + oldColumn + " IS DISTINCT FROM NEW." + newColumn + " THEN\n" +
-		"    RAISE EXCEPTION " + conflict + " USING ERRCODE = '23514';\n" +
-		"  END IF;\n" +
-		"  RETURN NEW;\n" +
-		"END\n" +
-		"$onwardpg$;"
+	functionSQL := "CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS " + plpgsqlBody("\n"+
+		"BEGIN\n"+
+		"  IF TG_OP = 'INSERT' THEN\n"+
+		"    IF NEW."+oldColumn+" IS NULL THEN\n"+
+		"      NEW."+oldColumn+" := NEW."+newColumn+";\n"+
+		"    ELSIF NEW."+newColumn+" IS NULL THEN\n"+
+		"      NEW."+newColumn+" := NEW."+oldColumn+";\n"+
+		"    ELSIF NEW."+oldColumn+" IS DISTINCT FROM NEW."+newColumn+" THEN\n"+
+		"      RAISE EXCEPTION "+conflict+" USING ERRCODE = '23514';\n"+
+		"    END IF;\n"+
+		"  ELSIF NEW."+oldColumn+" IS DISTINCT FROM OLD."+oldColumn+" AND NEW."+newColumn+" IS NOT DISTINCT FROM OLD."+newColumn+" THEN\n"+
+		"    NEW."+newColumn+" := NEW."+oldColumn+";\n"+
+		"  ELSIF NEW."+newColumn+" IS DISTINCT FROM OLD."+newColumn+" AND NEW."+oldColumn+" IS NOT DISTINCT FROM OLD."+oldColumn+" THEN\n"+
+		"    NEW."+oldColumn+" := NEW."+newColumn+";\n"+
+		"  ELSIF NEW."+oldColumn+" IS DISTINCT FROM OLD."+oldColumn+" AND NEW."+newColumn+" IS DISTINCT FROM OLD."+newColumn+" AND NEW."+oldColumn+" IS DISTINCT FROM NEW."+newColumn+" THEN\n"+
+		"    RAISE EXCEPTION "+conflict+" USING ERRCODE = '23514';\n"+
+		"  END IF;\n"+
+		"  RETURN NEW;\n"+
+		"END\n")
 	statements := []protocol.Statement{
 		statement("ALTER TABLE "+table+" ADD COLUMN "+renderColumn(shadow)+";", "expand", "review", true, "table_lock", "column_overlap_bridge"),
 		statement(functionSQL, "expand", "review", true, "column_overlap_bridge", "trigger_function"),
@@ -2132,8 +1917,8 @@ func renderColumnRename(rename renameColumn, strategy string, work protocol.Manu
 			"final_overlap_catchup", "data_movement", "table_scan", "unbounded_update", "long_transaction", "wal_volume", "replica_lag",
 		))
 	}
-	assertionSQL := "DO $onwardpg$ BEGIN IF EXISTS (SELECT 1 FROM " + table + " WHERE " + newColumn + " IS DISTINCT FROM " + oldColumn + ") THEN RAISE EXCEPTION " +
-		literal("onwardpg column rename equality assertion failed for "+rename.from.ObjectID().String()) + "; END IF; END $onwardpg$;"
+	assertionSQL := "DO " + plpgsqlBody(" BEGIN IF EXISTS (SELECT 1 FROM "+table+" WHERE "+newColumn+" IS DISTINCT FROM "+oldColumn+") THEN RAISE EXCEPTION "+
+		raiseMessage("onwardpg column rename equality assertion failed for "+rename.from.ObjectID().String())+"; END IF; END ")
 	statements = append(statements,
 		statement(assertionSQL, "contract", "review", true, "rename_equality_assertion", "table_scan"),
 		statement("DROP TRIGGER "+quote(triggerName)+" ON "+table+";", "contract", "review", true, "compatibility_removal", "table_lock"),
@@ -2294,13 +2079,13 @@ func appendNotNullConstraintRename(statements []protocol.Statement, table string
 // The statement therefore finds the real name at apply time through
 // pg_constraint (conrelid, conkey) and never names the replay's constraint.
 func renderNotNullConstraintRenameSQL(table, column, target string) string {
-	return "DO $onwardpg$ DECLARE current_name name; BEGIN " +
-		"SELECT con.conname INTO current_name FROM pg_constraint con " +
-		"JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] " +
-		"WHERE con.conrelid = " + literal(table) + "::regclass AND con.contype = 'n' AND array_length(con.conkey, 1) = 1 AND a.attname = " + literal(column) + "; " +
-		"IF current_name IS NULL THEN RAISE EXCEPTION " + literal(strings.ReplaceAll("onwardpg found no NOT NULL constraint on "+table+"."+quote(column), "%", "%%")) + "; END IF; " +
-		"IF current_name <> " + literal(target) + " THEN EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', " + literal(table) + "::regclass, current_name, " + literal(target) + "); END IF; " +
-		"END $onwardpg$;"
+	return "DO " + plpgsqlBody(" DECLARE current_name name; BEGIN "+
+		"SELECT con.conname INTO current_name FROM pg_constraint con "+
+		"JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] "+
+		"WHERE con.conrelid = "+literal(table)+"::regclass AND con.contype = 'n' AND array_length(con.conkey, 1) = 1 AND a.attname = "+literal(column)+"; "+
+		"IF current_name IS NULL THEN RAISE EXCEPTION "+raiseMessage("onwardpg found no NOT NULL constraint on "+table+"."+quote(column))+"; END IF; "+
+		"IF current_name <> "+literal(target)+" THEN EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', "+literal(table)+"::regclass, current_name, "+literal(target)+"); END IF; "+
+		"END ")
 }
 
 func assertedTableIdentity(hints []protocol.Hint, from, to pgschema.Table) bool {
@@ -2997,33 +2782,34 @@ func relationReferenceBoundary(value string, at int) bool {
 	}
 }
 
+// nextSQLToken advances over one identifier, literal, comment or other byte.
+// Rewrites can match identifiers without seeing text inside a protected token.
+func nextSQLToken(value string, start int) (string, int, bool) {
+	if name, end, ok := catalogIdentifier(value, start); ok {
+		return name, end, true
+	}
+	return "", max(start+1, skipSQLProtectedText(value, start)), false
+}
+
 func skipSQLProtectedText(value string, start int) int {
 	if start >= len(value) {
 		return start
 	}
-	switch value[start] {
-	case '\'':
+	switch delimiter := value[start]; delimiter {
+	case '\'', '"':
+		escapes := delimiter == '\'' && start > 0 && (value[start-1] == 'E' || value[start-1] == 'e') &&
+			(start == 1 || !isIdentifierPart(value[start-2]))
 		for at := start + 1; at < len(value); at++ {
-			if value[at] != '\'' {
-				continue
-			}
-			if at+1 < len(value) && value[at+1] == '\'' {
+			if escapes && value[at] == '\\' {
 				at++
 				continue
 			}
-			return at + 1
-		}
-		return len(value)
-	case '"':
-		for at := start + 1; at < len(value); at++ {
-			if value[at] != '"' {
-				continue
-			}
-			if at+1 < len(value) && value[at+1] == '"' {
+			if value[at] == delimiter {
+				if at+1 == len(value) || value[at+1] != delimiter {
+					return at + 1
+				}
 				at++
-				continue
 			}
-			return at + 1
 		}
 		return len(value)
 	case '-':
@@ -3034,15 +2820,29 @@ func skipSQLProtectedText(value string, start int) int {
 			return len(value)
 		}
 	case '/':
-		if start+1 < len(value) && value[start+1] == '*' {
-			if end := strings.Index(value[start+2:], "*/"); end >= 0 {
-				return start + 2 + end + 2
+		if strings.HasPrefix(value[start:], "/*") {
+			depth := 1
+			for at := start + 2; at+1 < len(value); at++ {
+				switch value[at : at+2] {
+				case "/*":
+					depth++
+					at++
+				case "*/":
+					depth--
+					if depth == 0 {
+						return at + 2
+					}
+					at++
+				}
 			}
 			return len(value)
 		}
 	case '$':
 		at := start + 1
-		for at < len(value) && (isIdentifierPart(value[at])) {
+		if at < len(value) && value[at] != '$' && !isIdentifierStart(value[at]) {
+			return start
+		}
+		for at < len(value) && value[at] != '$' && isIdentifierPart(value[at]) {
 			at++
 		}
 		if at < len(value) && value[at] == '$' {
@@ -3198,30 +2998,20 @@ func normalizeRoutineCallReferences(definition string, from, to pgschema.Routine
 	var result strings.Builder
 	result.Grow(len(definition))
 	changed := false
+tokens:
 	for at := 0; at < len(definition); {
-		if definition[at] == '\'' || definition[at] == '$' || (definition[at] == '-' && at+1 < len(definition) && definition[at+1] == '-') || (definition[at] == '/' && at+1 < len(definition) && definition[at+1] == '*') {
-			if end := skipSQLProtectedText(definition, at); end > at {
-				result.WriteString(definition[at:end])
-				at = end
-				continue
-			}
-		}
-		matched := false
 		for index, oldReference := range oldReferences {
 			end := at + len(oldReference)
 			if !strings.HasPrefix(definition[at:], oldReference) || (at > 0 && (isIdentifierPart(definition[at-1]) || definition[at-1] == '.')) || end >= len(definition) || definition[end] != '(' {
 				continue
 			}
 			result.WriteString(newReferences[index])
-			at = end
-			changed, matched = true, true
-			break
+			at, changed = end, true
+			continue tokens
 		}
-		if matched {
-			continue
-		}
-		result.WriteByte(definition[at])
-		at++
+		_, next, _ := nextSQLToken(definition, at)
+		result.WriteString(definition[at:next])
+		at = next
 	}
 	return result.String(), changed
 }
@@ -9639,6 +9429,20 @@ func withPhase(statements []protocol.Statement, phase, safety string, hazards ..
 		result[i] = statement
 	}
 	return result
+}
+
+// A quoted identifier or string inside the block can contain the delimiter.
+func plpgsqlBody(body string) string {
+	tag := "$onwardpg"
+	for strings.Contains(body, tag+"$") {
+		tag += "_"
+	}
+	tag += "$"
+	return tag + body + tag + ";"
+}
+
+func raiseMessage(message string) string {
+	return literal(strings.ReplaceAll(message, "%", "%%"))
 }
 
 func quote(identifier string) string          { return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"` }

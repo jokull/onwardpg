@@ -325,7 +325,7 @@ func writerAttestationGate(currentFingerprint, desiredFingerprint string) protoc
 func inlineBooleanAssertion(gate protocol.ContractGate, transitionID string) protocol.Statement {
 	query := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(gate.BooleanSQL), ";"))
 	message := literal("onwardpg contract gate failed: " + gate.ID)
-	sql := "DO $onwardpg$ BEGIN IF NOT COALESCE((" + query + "), false) THEN RAISE EXCEPTION " + message + "; END IF; END $onwardpg$;"
+	sql := "DO " + plpgsqlBody(" BEGIN IF NOT COALESCE(("+query+"), false) THEN RAISE EXCEPTION "+message+"; END IF; END ")
 	return protocol.Statement{
 		SQL: sql, Phase: protocol.PhaseContract, Safety: "review", Hazards: []string{"contract_data_assertion", "table_scan_possible"},
 		NonTransactional: false, TransitionID: transitionID, StatementTimeoutMS: 1200000, LockTimeoutMS: 3000,

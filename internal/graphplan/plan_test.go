@@ -1510,6 +1510,54 @@ func TestBuildSchemaQualifierOverridesSingleSchemaAndPreservesLiterals(t *testin
 	}
 }
 
+func TestBuildSchemaQualifierFollowsRenameWorkWithoutMutatingAnswers(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	before := pgschema.Column{Table: table.ObjectID(), Name: "old", Type: "text", Position: 1}
+	after := before
+	after.Name = "new"
+	current, desired := snapshotForTest(t, table, before), snapshotForTest(t, table, after)
+	const sql = `UPDATE app.orders SET "new" = "old" WHERE id = :id;`
+	work := &protocol.ManualWork{
+		Summary: "copy each row", ExecutionMode: protocol.ManualOperatorBatched,
+		ProgressKey: "id", IdempotencyNotes: "copy the same value",
+		Statements: []string{sql}, VerificationSQL: []string{"SELECT true;"},
+	}
+	key := before.ObjectID().String()
+	qualifier := "tenant"
+	result := buildForTest(t, current, desired, []protocol.Answer{
+		{Kind: "rename_column", Key: key, Value: after.ObjectID().String()},
+		{Kind: "rename_backfill_strategy", Key: key, Value: "manual_sql"},
+		{Kind: "rename_backfill", Key: key, Value: "provided", Manual: work},
+	}, Options{SchemaQualifier: &qualifier})
+	if result.Status != protocol.Planned || len(result.Operations) != 1 || len(result.Reconciliations) != 1 {
+		t.Fatalf("batched rename = %#v", result)
+	}
+	operation := result.Operations[0]
+	if strings.Contains(joinSQL(result), `"app".`) || !strings.Contains(joinSQL(result), `DO $onwardpg$ BEGIN IF EXISTS (SELECT 1 FROM "tenant"."orders"`) {
+		t.Errorf("wrong schema in phase SQL: %s", joinSQL(result))
+	}
+	if !strings.Contains(operation.BatchTemplate[0], `UPDATE "tenant".orders`) ||
+		!strings.Contains(operation.CompletionSQL, `FROM "tenant"."orders"`) ||
+		operation.BatchTemplate[0] != result.Reconciliations[0].Work.Statements[0] ||
+		operation.CompletionSQL != gateByKind(t, result.ContractGates, "manual_reconciliation").BooleanSQL {
+		t.Errorf("operation and gate must use the same target: %#v", operation)
+	}
+	if work.Statements[0] != sql {
+		t.Fatalf("rewrote caller's backfill: %v", work.Statements)
+	}
+}
+
+func TestBuildSchemaQualifierKeepsDottedNamesAndQuotedTextIntact(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "events"}
+	value := `$tag$app.event$tag$ || $$app.event$$ || E'it\'s app.event' /* /* nested */ app.event */`
+	column := pgschema.Column{Table: table.ObjectID(), Name: "app.event", Type: "text", Default: &value}
+	qualifier := "tenant"
+	result := buildForTest(t, pgschema.New(), snapshotForTest(t, table, column), nil, Options{SchemaQualifier: &qualifier})
+	if sql := joinSQL(result); !strings.Contains(sql, `CREATE TABLE "tenant"."events" ("app.event" text DEFAULT `+value) {
+		t.Fatalf("qualified SQL = %s", sql)
+	}
+}
+
 func TestBuildSchemaQualifierEmptyEmitsUnqualifiedNames(t *testing.T) {
 	current, desired := pgschema.New(), pgschema.New()
 	table := pgschema.Table{Schema: "app", Name: "orders"}
@@ -4669,8 +4717,9 @@ func TestColumnRenamePreservesAutomaticallyRewrittenConstraint(t *testing.T) {
 }
 
 func TestRenameIdentifierTokensPreservesStrings(t *testing.T) {
-	got := renameIdentifierTokens(`CHECK ((old_name <> 'old_name') AND "old_name" IS NOT NULL)`, map[string]string{"old_name": "new_name"})
-	want := `CHECK ((new_name <> 'old_name') AND "new_name" IS NOT NULL)`
+	const suffix = ` /* old_name */ || $$old_name$$ || $q$old_name$q$ || E'it\'s old_name'`
+	got := renameIdentifierTokens(`CHECK ((old_name <> 'old_name') AND "old_name" IS NOT NULL)`+suffix, map[string]string{"old_name": "new_name"})
+	want := `CHECK ((new_name <> 'old_name') AND "new_name" IS NOT NULL)` + suffix
 	if got != want {
 		t.Fatalf("renameIdentifierTokens = %q, want %q", got, want)
 	}
@@ -4770,12 +4819,13 @@ func TestColumnRenameHandsOffUnprovenDependentViewClosure(t *testing.T) {
 func TestNormalizeRoutineCallReferencesSkipsLiteralsAndBareNames(t *testing.T) {
 	from := pgschema.Routine{Schema: "app", Name: "old_double", Signature: "v integer", Kind: "function"}
 	to := pgschema.Routine{Schema: "app", Name: "new_double", Signature: "v integer", Kind: "function"}
-	definition := "SELECT 'app.old_double(1)' AS literal, app.old_double(1) AS value, old_double(1) AS bare"
+	const suffix = `, "app.old_double(1)", $f$app.old_double(1)$f$ /* app.old_double(1) */`
+	definition := "SELECT 'app.old_double(1)' AS literal, app.old_double(1) AS value, old_double(1) AS bare" + suffix
 	got, changed := normalizeRoutineCallReferences(definition, from, to)
 	if !changed {
 		t.Fatal("expected qualified routine call to be normalized")
 	}
-	want := "SELECT 'app.old_double(1)' AS literal, app.new_double(1) AS value, old_double(1) AS bare"
+	want := "SELECT 'app.old_double(1)' AS literal, app.new_double(1) AS value, old_double(1) AS bare" + suffix
 	if got != want {
 		t.Fatalf("normalized routine references = %q, want %q", got, want)
 	}
