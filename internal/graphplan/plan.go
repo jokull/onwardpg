@@ -203,6 +203,11 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if unsupported := unionStrings(current.Unsupported(), desired.Unsupported()); len(unsupported) > 0 {
 		return unsupportedResult(result, resolver, unsupported)
 	}
+	for _, answer := range answers.Answers {
+		if err := validateDecisionKeys(current, desired, answer.Key, answer.Value); err != nil {
+			return protocol.Result{}, err
+		}
+	}
 
 	changes := change.Between(current, desired)
 	result.Analysis = append(result.Analysis, crossTypeColumnIdentityAnalysis(changes, options.IdentityHints)...)
@@ -232,8 +237,15 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 		if err := resolver.ValidateAllUsed(); err != nil {
 			return protocol.Result{}, err
 		}
+		for index, question := range questions {
+			if err := validateDecisionKeys(current, desired, append([]string{question.Key}, question.Choices...)...); err != nil {
+				return protocol.Result{}, err
+			}
+			if question.ScopeFingerprint == "" {
+				questions[index].ScopeFingerprint = questionScopeFingerprint(question, current, desired)
+			}
+		}
 		result.Status, result.Questions = protocol.NeedsInput, questions
-		scopeQuestions(questions, current, desired)
 		return result, nil
 	}
 	renames := &renameResolver{

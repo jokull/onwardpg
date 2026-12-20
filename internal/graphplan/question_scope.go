@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -17,12 +18,16 @@ type scopedQuestionObject struct {
 	Dependencies []string        `json:"dependencies,omitempty"`
 }
 
-func scopeQuestions(questions []protocol.Question, current, desired *pgschema.Snapshot) {
-	for index, question := range questions {
-		if question.ScopeFingerprint == "" {
-			questions[index].ScopeFingerprint = questionScopeFingerprint(question, current, desired)
+// Protocol keys join identifiers with colons. Never let a single answer
+// authorize changes to distinct objects sharing the same key.
+func validateDecisionKeys(current, desired *pgschema.Snapshot, keys ...string) error {
+	for _, key := range keys {
+		before, after := current.IDsForKey(key), desired.IDsForKey(key)
+		if len(before) > 1 || len(after) > 1 || len(before) == 1 && len(after) == 1 && before[0] != after[0] {
+			return fmt.Errorf("ambiguous decision key %q identifies multiple PostgreSQL objects", key)
 		}
 	}
+	return nil
 }
 
 func questionScopeFingerprint(question protocol.Question, current, desired *pgschema.Snapshot) string {
