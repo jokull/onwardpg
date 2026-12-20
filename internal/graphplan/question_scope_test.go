@@ -37,6 +37,32 @@ func TestQuestionScopeIgnoresUnrelatedObjectsAndTracksParticipants(t *testing.T)
 	}
 }
 
+func TestBuildScopesEachRequiredColumnToItsClosure(t *testing.T) {
+	current, desired, _ := additiveSnapshots(t, 2, true)
+	scopes := func() []string {
+		t.Helper()
+		plan := buildForTest(t, current, desired, nil, Options{})
+		if plan.Status != protocol.NeedsInput || len(plan.Questions) != 2 {
+			t.Fatalf("expected two reconciliation questions, got %#v", plan)
+		}
+		return []string{plan.Questions[0].ScopeFingerprint, plan.Questions[1].ScopeFingerprint}
+	}
+	before := scopes()
+	if before[0] == "" || before[0] == before[1] {
+		t.Fatalf("missing or shared scope: %v", before)
+	}
+	first := pgschema.ID{Kind: pgschema.KindColumn, Schema: "app", Name: "entity_0000", Part: "feature_value"}
+	second := first
+	second.Name = "entity_0001"
+	if err := desired.AddDependency(second, first); err != nil {
+		t.Fatal(err)
+	}
+	after := scopes()
+	if after[0] == before[0] || after[1] == before[1] {
+		t.Fatalf("new dependency must change both decisions: %v -> %v", before, after)
+	}
+}
+
 func scopeSnapshot(t *testing.T, tables ...pgschema.Table) *pgschema.Snapshot {
 	t.Helper()
 	snapshot := pgschema.New()

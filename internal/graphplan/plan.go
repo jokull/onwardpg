@@ -946,169 +946,6 @@ func unsupportedResult(result protocol.Result, resolver *protocol.Resolver, unsu
 	return result, nil
 }
 
-type scopedQuestionObject struct {
-	ID           string          `json:"id"`
-	Definition   json.RawMessage `json:"definition"`
-	Dependencies []string        `json:"dependencies,omitempty"`
-}
-
-func scopeQuestions(questions []protocol.Question, current, desired *pgschema.Snapshot) {
-	for index := range questions {
-		questions[index].ScopeFingerprint = questionScopeFingerprint(questions[index], current, desired)
-	}
-}
-
-func questionScopeFingerprint(question protocol.Question, current, desired *pgschema.Snapshot) string {
-	currentExcluded, desiredExcluded := renameTableScopeExclusions(question, current, desired)
-	document := struct {
-		Kind           string                 `json:"kind"`
-		Key            string                 `json:"key"`
-		Choices        []string               `json:"choices"`
-		AllowsFreeform bool                   `json:"allows_freeform"`
-		ScopeObjects   []string               `json:"scope_objects,omitempty"`
-		Current        []scopedQuestionObject `json:"current"`
-		Desired        []scopedQuestionObject `json:"desired"`
-	}{
-		Kind: question.Kind, Key: question.Key, Choices: append([]string(nil), question.Choices...),
-		AllowsFreeform: question.AllowsFreeform, ScopeObjects: append([]string(nil), question.ScopeObjects...),
-		Current: questionScopeObjects(current, question, currentExcluded),
-		Desired: questionScopeObjects(desired, question, desiredExcluded),
-	}
-	if len(document.Current) == 0 && len(document.Desired) == 0 {
-		return ""
-	}
-	data, err := json.Marshal(document)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-func questionScopeObjects(snapshot *pgschema.Snapshot, question protocol.Question, excluded map[pgschema.ID]bool) []scopedQuestionObject {
-	selectedNames := map[string]bool{question.Key: true}
-	for _, choice := range question.Choices {
-		selectedNames[choice] = true
-	}
-	for _, name := range question.ScopeObjects {
-		selectedNames[name] = true
-	}
-	selected := make(map[pgschema.ID]bool)
-	ids := snapshot.IDs()
-	for _, id := range ids {
-		if selectedNames[id.String()] && !excluded[id] {
-			selected[id] = true
-		}
-	}
-
-	// First collect the complete dependent closure of the participating
-	// objects. Then include its dependency closure without walking back out
-	// through shared parents such as schemas; an unrelated table in the same
-	// schema must not invalidate an otherwise identical decision.
-	queue := make([]pgschema.ID, 0, len(selected))
-	for id := range selected {
-		queue = append(queue, id)
-	}
-	for len(queue) > 0 {
-		dependency := queue[0]
-		queue = queue[1:]
-		for _, candidate := range ids {
-			if selected[candidate] || excluded[candidate] || !containsID(snapshot.Dependencies(candidate), dependency) {
-				continue
-			}
-			selected[candidate] = true
-			queue = append(queue, candidate)
-		}
-	}
-	queue = queue[:0]
-	for id := range selected {
-		queue = append(queue, id)
-	}
-	for len(queue) > 0 {
-		id := queue[0]
-		queue = queue[1:]
-		for _, dependency := range snapshot.Dependencies(id) {
-			if selected[dependency] || excluded[dependency] {
-				continue
-			}
-			selected[dependency] = true
-			queue = append(queue, dependency)
-		}
-	}
-
-	objects := make([]scopedQuestionObject, 0, len(selected))
-	for _, id := range ids {
-		if !selected[id] {
-			continue
-		}
-		object, _ := snapshot.Object(id)
-		// PostgreSQL appends new columns physically. Position can therefore
-		// change for a participating column when an unrelated accepted column
-		// lands ahead of it in declarative DDL; that does not change the product
-		// identity, conversion, cleanup, or enforcement decision being scoped.
-		if column, ok := object.(pgschema.Column); ok {
-			column.Position = 0
-			object = column
-		}
-		definition, err := json.Marshal(object)
-		if err != nil {
-			definition = []byte("null")
-		}
-		dependencies := snapshot.Dependencies(id)
-		dependencyNames := make([]string, 0, len(dependencies))
-		for _, dependency := range dependencies {
-			if selected[dependency] {
-				dependencyNames = append(dependencyNames, dependency.String())
-			}
-		}
-		objects = append(objects, scopedQuestionObject{ID: id.String(), Definition: definition, Dependencies: dependencyNames})
-	}
-	return objects
-}
-
-// A new child on the desired side is an independent structural edit, not
-// evidence that an otherwise credible table identity changed. Excluding only
-// unpaired direct children keeps a rename receipt stable while a feature adds
-// a column; modifications to children present on both sides still invalidate
-// the receipt.
-func renameTableScopeExclusions(question protocol.Question, current, desired *pgschema.Snapshot) (map[pgschema.ID]bool, map[pgschema.ID]bool) {
-	currentExcluded, desiredExcluded := make(map[pgschema.ID]bool), make(map[pgschema.ID]bool)
-	// With one candidate plus "create", new-only columns can be excluded from
-	// the rename receipt. Multiple candidates must retain their full closures
-	// because each candidate can differ independently.
-	if question.Kind != "rename_table" || len(question.Choices) != 2 {
-		return currentExcluded, desiredExcluded
-	}
-	fromObject, fromExists := objectByString(current, question.Key)
-	toObject, toExists := objectByString(desired, question.Choices[0])
-	from, fromOK := fromObject.(pgschema.Table)
-	to, toOK := toObject.(pgschema.Table)
-	if !fromExists || !toExists || !fromOK || !toOK {
-		return currentExcluded, desiredExcluded
-	}
-	fromChildren, toChildren := tableChildren(current, from.ObjectID()), tableChildren(desired, to.ObjectID())
-	for key, child := range fromChildren {
-		if _, exists := toChildren[key]; !exists {
-			currentExcluded[child.ObjectID()] = true
-		}
-	}
-	for key, child := range toChildren {
-		if _, exists := fromChildren[key]; !exists {
-			desiredExcluded[child.ObjectID()] = true
-		}
-	}
-	return currentExcluded, desiredExcluded
-}
-
-func objectByString(snapshot *pgschema.Snapshot, value string) (pgschema.Object, bool) {
-	for _, id := range snapshot.IDs() {
-		if id.String() == value {
-			return snapshot.Object(id)
-		}
-	}
-	return nil, false
-}
-
 func containsID(ids []pgschema.ID, wanted pgschema.ID) bool {
 	for _, id := range ids {
 		if id == wanted {
@@ -1918,44 +1755,19 @@ func assertedColumnIdentity(hints []protocol.Hint, from, to pgschema.Column) boo
 // allowing a view or index diff to render beside the unresolved transition can
 // produce SQL which is invalid before either endpoint exists.
 func consumeColumnTransitionChanges(changes []change.Change, current, desired *pgschema.Snapshot, from, to pgschema.Column, consumed map[pgschema.ID]bool) []pgschema.ID {
-	currentClosure := dependentClosure(current, from.ObjectID())
-	desiredClosure := dependentClosure(desired, to.ObjectID())
+	currentClosure := map[pgschema.ID]bool{from.ObjectID(): true}
+	desiredClosure := map[pgschema.ID]bool{to.ObjectID(): true}
+	includeClosure(currentClosure, nil, current.Dependents)
+	includeClosure(desiredClosure, nil, desired.Dependents)
+	maps.Copy(currentClosure, desiredClosure)
 	for _, item := range changes {
-		if currentClosure[item.ID] || desiredClosure[item.ID] {
+		if currentClosure[item.ID] {
 			consumed[item.ID] = true
 		}
 	}
-	ids := make([]pgschema.ID, 0, len(currentClosure)+len(desiredClosure))
-	seen := make(map[pgschema.ID]bool)
-	for id := range currentClosure {
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	for id := range desiredClosure {
-		if !seen[id] {
-			ids = append(ids, id)
-		}
-	}
+	ids := slices.Collect(maps.Keys(currentClosure))
 	sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
 	return ids
-}
-
-func dependentClosure(snapshot *pgschema.Snapshot, root pgschema.ID) map[pgschema.ID]bool {
-	closure := map[pgschema.ID]bool{root: true}
-	queue := []pgschema.ID{root}
-	ids := snapshot.IDs()
-	for len(queue) > 0 {
-		dependency := queue[0]
-		queue = queue[1:]
-		for _, candidate := range ids {
-			if closure[candidate] || !containsID(snapshot.Dependencies(candidate), dependency) {
-				continue
-			}
-			closure[candidate] = true
-			queue = append(queue, candidate)
-		}
-	}
-	return closure
 }
 
 func desiredViewDefinitions(snapshot *pgschema.Snapshot, closure []pgschema.ID) []string {

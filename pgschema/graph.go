@@ -1,4 +1,4 @@
-// Package graph defines the typed PostgreSQL schema graph used by onwardpg.
+// Package pgschema defines the typed PostgreSQL schema graph used by onwardpg.
 //
 // A node is a database object and an edge points from that node to an object it
 // depends on. Keeping the direction explicit makes both creation order and
@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -54,7 +55,8 @@ type ID struct {
 }
 
 func (id ID) String() string {
-	parts := []string{string(id.Kind)}
+	parts := make([]string, 1, 5)
+	parts[0] = string(id.Kind)
 	if id.Schema != "" {
 		parts = append(parts, id.Schema)
 	}
@@ -556,12 +558,12 @@ type Snapshot struct {
 	unsupported map[string]struct{}
 	ignored     map[string]struct{}
 
-	// order is the canonical ID order. It is built on the first read after a
-	// write, because planners list every object many times and a sort per call
-	// made large schemas quadratic. Add clears it. The mutex makes concurrent
-	// reads of a finished snapshot safe; writes are still single-threaded.
-	orderMu sync.Mutex
-	order   []ID
+	// Build indexes on first use. The mutex protects concurrent reads of a
+	// finished snapshot. Writes are single-threaded and invalidate affected indexes.
+	indexMu    sync.Mutex
+	order      []ID
+	byKey      map[string][]ID
+	dependents map[ID][]ID
 }
 
 func New() *Snapshot {
@@ -590,9 +592,7 @@ func (s *Snapshot) Add(object Object) error {
 	}
 	s.objects[id] = object
 	s.deps[id] = make(map[ID]struct{})
-	s.orderMu.Lock()
-	s.order = nil
-	s.orderMu.Unlock()
+	s.order, s.byKey = nil, nil
 	return nil
 }
 
@@ -645,6 +645,7 @@ func (s *Snapshot) AddDependency(object, dependency ID) error {
 		return fmt.Errorf("dependency target %s is not in snapshot", dependency)
 	}
 	s.deps[object][dependency] = struct{}{}
+	s.dependents = nil
 	return nil
 }
 
@@ -756,23 +757,20 @@ func (s *Snapshot) Project(transform func(Object) (Object, bool), keepUnsupporte
 
 // IDs returns every object ID in canonical order. The caller owns the slice.
 func (s *Snapshot) IDs() []ID {
-	order := s.canonicalOrder()
-	ids := make([]ID, len(order))
-	copy(ids, order)
-	return ids
+	return slices.Clone(s.canonicalOrder())
 }
 
 // canonicalOrder returns the shared sorted ID slice. Callers must not change
 // it. An empty snapshot yields an empty, non-nil slice, as IDs always has.
 func (s *Snapshot) canonicalOrder() []ID {
-	s.orderMu.Lock()
-	defer s.orderMu.Unlock()
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
 	if s.order == nil {
 		ids := make([]ID, 0, len(s.objects))
 		for id := range s.objects {
 			ids = append(ids, id)
 		}
-		sortIDs(ids)
+		SortIDs(ids)
 		s.order = ids
 	}
 	return s.order
@@ -810,12 +808,44 @@ func ValidateObjectOrder(snapshot *Snapshot, order []ID) error {
 	return nil
 }
 
+// IDsForKey looks up a protocol key in canonical order. Quoted identifiers
+// can contain colons, so distinct IDs can have the same string representation.
+func (s *Snapshot) IDsForKey(key string) []ID {
+	ids := s.canonicalOrder()
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if s.byKey == nil {
+		s.byKey = make(map[string][]ID, len(ids))
+		for _, id := range ids {
+			name := id.String()
+			s.byKey[name] = append(s.byKey[name], id)
+		}
+	}
+	return slices.Clone(s.byKey[key])
+}
+
+// Dependents returns the objects that directly depend on id in canonical order.
+func (s *Snapshot) Dependents(id ID) []ID {
+	ids := s.canonicalOrder()
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if s.dependents == nil {
+		s.dependents = make(map[ID][]ID)
+		for _, object := range ids {
+			for dependency := range s.deps[object] {
+				s.dependents[dependency] = append(s.dependents[dependency], object)
+			}
+		}
+	}
+	return slices.Clone(s.dependents[id])
+}
+
 func (s *Snapshot) Dependencies(id ID) []ID {
 	deps := make([]ID, 0, len(s.deps[id]))
 	for dependency := range s.deps[id] {
 		deps = append(deps, dependency)
 	}
-	sortIDs(deps)
+	SortIDs(deps)
 	return deps
 }
 
@@ -1018,7 +1048,7 @@ func (s *Snapshot) components() [][]ID {
 				break
 			}
 		}
-		sortIDs(component)
+		SortIDs(component)
 		components = append(components, component)
 	}
 	for _, id := range s.canonicalOrder() {
@@ -1029,7 +1059,8 @@ func (s *Snapshot) components() [][]ID {
 	return components
 }
 
-func sortIDs(ids []ID) {
+// SortIDs puts typed IDs in the canonical order used by snapshots.
+func SortIDs(ids []ID) {
 	if len(ids) > 1 {
 		sort.Slice(ids, func(i, j int) bool { return lessID(ids[i], ids[j]) })
 	}

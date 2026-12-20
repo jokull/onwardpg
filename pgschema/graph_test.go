@@ -2,9 +2,36 @@ package pgschema
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestSnapshotLookupsTrackNewEdgesAndAmbiguousKeys(t *testing.T) {
+	s := New()
+	a := Table{Schema: "a", Name: "b:c"}
+	b := Table{Schema: "a:b", Name: "c"}
+	if err := s.Add(a); err != nil {
+		t.Fatal(err)
+	}
+	key := a.ObjectID().String()
+	if got := s.IDsForKey(key); !slices.Equal(got, []ID{a.ObjectID()}) || len(s.Dependents(a.ObjectID())) != 0 {
+		t.Fatalf("initial lookup: %v", got)
+	}
+	if err := s.Add(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddDependency(b.ObjectID(), a.ObjectID()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		ids, dependents := s.IDsForKey(key), s.Dependents(a.ObjectID())
+		if !slices.Equal(ids, []ID{a.ObjectID(), b.ObjectID()}) || !slices.Equal(dependents, []ID{b.ObjectID()}) {
+			t.Fatalf("lookup after adding b: %v, dependents %v", ids, dependents)
+		}
+		ids[0], dependents[0] = ID{}, ID{}
+	}
+}
 
 func TestBatchesOrdersDependenciesDeterministically(t *testing.T) {
 	snapshot := New()

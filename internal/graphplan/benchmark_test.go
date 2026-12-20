@@ -11,7 +11,7 @@ import (
 func BenchmarkBuildLargeAdditiveSchema(b *testing.B) {
 	for _, tables := range []int{100, 1000} {
 		b.Run(fmt.Sprintf("tables_%d", tables), func(b *testing.B) {
-			current, desired, objects := additiveBenchmarkSnapshots(b, tables)
+			current, desired, objects := additiveSnapshots(b, tables, false)
 			b.ResetTimer()
 			for range b.N {
 				result, err := Build(current, desired, protocol.Answers{}, Options{})
@@ -27,7 +27,26 @@ func BenchmarkBuildLargeAdditiveSchema(b *testing.B) {
 	}
 }
 
-func additiveBenchmarkSnapshots(tb testing.TB, tables int) (*pgschema.Snapshot, *pgschema.Snapshot, int) {
+func BenchmarkBuildRequiredColumns(b *testing.B) {
+	for _, tables := range []int{100, 1000} {
+		b.Run(fmt.Sprintf("tables_%d", tables), func(b *testing.B) {
+			current, desired, objects := additiveSnapshots(b, tables, true)
+			b.ResetTimer()
+			for range b.N {
+				result, err := Build(current, desired, protocol.Answers{}, Options{})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if result.Status != protocol.NeedsInput || len(result.Questions) != tables || result.Questions[0].ScopeFingerprint == "" {
+					b.Fatalf("result status=%s questions=%d", result.Status, len(result.Questions))
+				}
+			}
+			b.ReportMetric(float64(objects), "objects/plan")
+		})
+	}
+}
+
+func additiveSnapshots(tb testing.TB, tables int, required bool) (*pgschema.Snapshot, *pgschema.Snapshot, int) {
 	tb.Helper()
 	current, desired := pgschema.New(), pgschema.New()
 	schema := pgschema.Schema{Name: "app"}
@@ -60,7 +79,7 @@ func additiveBenchmarkSnapshots(tb testing.TB, tables int) (*pgschema.Snapshot, 
 				objects++
 			}
 		}
-		added := pgschema.Column{Table: table.ObjectID(), Name: "feature_value", Position: 6, Type: "bigint"}
+		added := pgschema.Column{Table: table.ObjectID(), Name: "feature_value", Position: 6, Type: "bigint", NotNull: required}
 		if err := desired.Add(added); err != nil {
 			tb.Fatal(err)
 		}
