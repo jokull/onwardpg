@@ -2,9 +2,36 @@ package pgschema
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestSnapshotLookupsTrackNewEdgesAndAmbiguousKeys(t *testing.T) {
+	s := New()
+	a := Table{Schema: "a", Name: "b:c"}
+	b := Table{Schema: "a:b", Name: "c"}
+	if err := s.Add(a); err != nil {
+		t.Fatal(err)
+	}
+	key := a.ObjectID().String()
+	if got := s.IDsForKey(key); !slices.Equal(got, []ID{a.ObjectID()}) || len(s.Dependents(a.ObjectID())) != 0 {
+		t.Fatalf("initial lookup: %v", got)
+	}
+	if err := s.Add(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddDependency(b.ObjectID(), a.ObjectID()); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		ids, dependents := s.IDsForKey(key), s.Dependents(a.ObjectID())
+		if !slices.Equal(ids, []ID{a.ObjectID(), b.ObjectID()}) || !slices.Equal(dependents, []ID{b.ObjectID()}) {
+			t.Fatalf("lookup after adding b: %v, dependents %v", ids, dependents)
+		}
+		ids[0], dependents[0] = ID{}, ID{}
+	}
+}
 
 func TestBatchesOrdersDependenciesDeterministically(t *testing.T) {
 	snapshot := New()
@@ -90,6 +117,42 @@ func TestBatchesPreserveForeignKeyCycle(t *testing.T) {
 	batches := snapshot.Batches()
 	if len(batches) != 1 || !batches[0].Cyclic || len(batches[0].Objects) != 2 {
 		t.Fatalf("expected one cyclic component, got %#v", batches)
+	}
+}
+
+func TestBatchesOrderReadyColumnsConsistentlyAroundACycle(t *testing.T) {
+	snapshot := New()
+	table := Table{Schema: "app", Name: "orders"}
+	first := Column{Table: table.ObjectID(), Name: "z", Position: 1}
+	middle := Column{Table: table.ObjectID(), Name: "m", Position: 2}
+	last := Column{Table: table.ObjectID(), Name: "a", Position: 3}
+	view := View{Schema: "app", Name: "summary"}
+	for _, object := range []Object{last, first, middle, view, table} {
+		if err := snapshot.Add(object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, column := range []Column{first, middle, last} {
+		if err := snapshot.AddDependency(column.ObjectID(), table.ObjectID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := snapshot.AddDependency(middle.ObjectID(), view.ObjectID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.AddDependency(view.ObjectID(), middle.ObjectID()); err != nil {
+		t.Fatal(err)
+	}
+	want := []Batch{
+		{Objects: []Object{table}},
+		{Objects: []Object{first}},
+		{Objects: []Object{middle, view}, Cyclic: true},
+		{Objects: []Object{last}},
+	}
+	for range 20 {
+		if got := snapshot.Batches(); !reflect.DeepEqual(got, want) {
+			t.Fatalf("batches = %#v, want table, z, (m, summary), a", got)
+		}
 	}
 }
 
@@ -203,24 +266,46 @@ func FuzzBatchesContainEveryObjectExactlyOnce(f *testing.F) {
 				t.Fatal(err)
 			}
 		}
-		pairs := [][2]int{{0, 1}, {1, 0}, {1, 2}, {2, 1}, {0, 2}, {2, 0}}
+		var path [3][3]bool
+		pairs := [][2]int{{0, 1}, {1, 0}, {1, 2}, {2, 1}, {0, 2}, {2, 0}, {0, 0}, {2, 2}}
 		for bit, pair := range pairs {
 			if edges&(1<<bit) == 0 {
 				continue
 			}
+			path[pair[0]][pair[1]] = true
 			if err := snapshot.AddDependency(objects[pair[0]].ObjectID(), objects[pair[1]].ObjectID()); err != nil {
 				t.Fatal(err)
 			}
 		}
-		seen := make(map[ID]int)
-		for _, batch := range snapshot.Batches() {
-			for _, object := range batch.Objects {
-				seen[object.ObjectID()]++
+		// Independently derive reachability for this small graph.
+		for k := range objects {
+			for i := range objects {
+				for j := range objects {
+					path[i][j] = path[i][j] || path[i][k] && path[k][j]
+				}
 			}
 		}
-		for _, object := range objects {
-			if seen[object.ObjectID()] != 1 {
-				t.Fatalf("object %s appeared %d times for edges %08b", object.ObjectID(), seen[object.ObjectID()], edges)
+		position := make(map[ID]int)
+		batches := snapshot.Batches()
+		for index, batch := range batches {
+			for _, object := range batch.Objects {
+				if _, duplicate := position[object.ObjectID()]; duplicate {
+					t.Fatalf("%s appears twice", object.ObjectID())
+				}
+				position[object.ObjectID()] = index
+			}
+		}
+		for i, object := range objects {
+			at, found := position[object.ObjectID()]
+			if !found || batches[at].Cyclic != path[i][i] {
+				t.Fatalf("missing object or wrong cycle flag for %s: %v", object.ObjectID(), batches)
+			}
+			for j, other := range objects {
+				there := position[other.ObjectID()]
+				sameComponent := i == j || path[i][j] && path[j][i]
+				if (at == there) != sameComponent || path[i][j] && at < there {
+					t.Fatalf("invalid component order for edges %08b: %v", edges, batches)
+				}
 			}
 		}
 	})
@@ -352,6 +437,18 @@ func TestNormalizeDefaultEquivalentTimestampForms(t *testing.T) {
 	}
 }
 
+func TestNormalizeDefaultIgnoresParenthesesInsideQuotes(t *testing.T) {
+	for _, expression := range []string{
+		`('('::text || (now())::text) || ((now())::text || ')'::text)`,
+		`("a(b"()) + ("c)d"())`,
+	} {
+		wrapped := "(" + expression + ")"
+		if got := *NormalizeDefault(&wrapped); got != expression {
+			t.Errorf("normalized default = %q, want %q", got, expression)
+		}
+	}
+}
+
 func TestCanonicalOrderFollowsEveryAdd(t *testing.T) {
 	snapshot := New()
 	if ids := snapshot.IDs(); ids == nil || len(ids) != 0 {
@@ -389,6 +486,40 @@ func TestCanonicalOrderFollowsEveryAdd(t *testing.T) {
 	}
 	if got, want := names(), []string{"schema:a", "schema:m", "schema:z"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("objects after a rejected Add = %#v, want %#v", got, want)
+	}
+}
+
+func TestColumnsFollowDeclarationOrderWithinOneTable(t *testing.T) {
+	snapshot := New()
+	orders := Table{Schema: "app", Name: "orders"}.ObjectID()
+	for _, table := range []ID{
+		orders,
+		Table{Schema: "app", Name: "orders_archive"}.ObjectID(),
+		Table{Schema: "other", Name: "orders"}.ObjectID(),
+	} {
+		if err := snapshot.Add(Column{Table: table, Name: "z", Position: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	columns := snapshot.Columns(orders)
+	if len(columns) != 1 || columns[0].Table != orders {
+		t.Fatalf("orders columns = %#v", columns)
+	}
+	columns[0].Name = "edited"
+	for _, name := range []string{"b", "a"} {
+		if err := snapshot.Add(Column{Table: orders, Name: name, Position: 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var names []string
+	for _, column := range snapshot.Columns(orders) {
+		names = append(names, column.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"z", "a", "b"}) {
+		t.Fatalf("columns after Add = %v", names)
+	}
+	if got := snapshot.Columns(ID{Kind: KindView, Schema: "app", Name: "orders"}); len(got) != 0 {
+		t.Fatalf("columns from a different relation = %#v", got)
 	}
 }
 

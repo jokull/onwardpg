@@ -78,6 +78,22 @@ func TestContradictoryRenameAndDropHintsFail(t *testing.T) {
 	}
 }
 
+func TestMatchQuestionsUsesExactNamesAndOfferedChoices(t *testing.T) {
+	current, desired, question := renameFixture(t)
+	question.Choices[1] = "preserve"
+	manual := protocol.Question{Kind: "rename_backfill", Key: question.Key, Choices: []string{"provided"}}
+	hints := []protocol.Hint{
+		{Kind: "drop", Object: "column", Name: []string{"public", "users", "name"}},
+		{Kind: "confirm", Object: "column", Name: []string{"public", "users", "name"}, Action: manual.Kind},
+		{Kind: "preserve", Object: "column", Name: []string{"public", "other", "name"}},
+		{Kind: "preserve", Object: "column", Name: []string{"public", "users", "name"}},
+	}
+	matched, err := MatchQuestions([]protocol.Question{question, manual}, hints, current, desired)
+	if err != nil || len(matched.Answers) != 1 || matched.Answers[0].Value != "preserve" || len(matched.Used) != 1 || !matched.Used[3] {
+		t.Fatalf("matched = %#v, %v", matched, err)
+	}
+}
+
 func renameFixture(t *testing.T) (*pgschema.Snapshot, *pgschema.Snapshot, protocol.Question) {
 	t.Helper()
 	table := pgschema.Table{Schema: "public", Name: "users"}

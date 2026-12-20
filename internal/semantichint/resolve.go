@@ -3,6 +3,7 @@ package semantichint
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -27,8 +28,7 @@ func Resolve(current, desired *pgschema.Snapshot, hints []protocol.Hint, options
 	if err := protocol.ValidateHints(hints); err != nil {
 		return Resolution{}, err
 	}
-	identityUsed, err := ApplyIdentityHints(current, desired, hints, &options)
-	if err != nil {
+	if err := ApplyIdentityHints(current, desired, hints, &options); err != nil {
 		return Resolution{}, err
 	}
 	result, err := graphplan.Build(current, desired, protocol.Answers{}, options)
@@ -38,51 +38,59 @@ func Resolve(current, desired *pgschema.Snapshot, hints []protocol.Hint, options
 	resolution := Resolution{Result: result, Answers: protocol.Answers{
 		CurrentFingerprint: result.CurrentFingerprint, DesiredFingerprint: result.DesiredFingerprint,
 	}}
-	used := identityUsed
-	for iteration := 0; iteration <= len(hints)*2+1; iteration++ {
-		resolution.Questions = mergeQuestions(resolution.Questions, resolution.Result.Questions)
-		if resolution.Result.Status != protocol.NeedsInput {
-			if err := rejectUnused(hints, used, current, desired, options); err != nil {
-				return Resolution{}, err
-			}
-			resolution.Hints = usedHints(hints, used)
-			resolution.Answers = resolution.Answers.Canonical()
-			return resolution, nil
+	return resolution.Continue(current, desired, hints, 0, options)
+}
+
+// Continue resolves hints from a fresh plan or one with answers carried
+// across a restack. Only explore later choices consistent with those answers.
+func (r Resolution) Continue(current, desired *pgschema.Snapshot, hints []protocol.Hint, carried int, options graphplan.Options) (Resolution, error) {
+	used := make(map[int]bool, len(hints))
+	for index := range carried {
+		used[index] = true
+	}
+	for iteration := 0; r.Result.Status == protocol.NeedsInput; iteration++ {
+		if iteration > len(hints)*2+1 {
+			return Resolution{}, fmt.Errorf("semantic hint planning did not converge")
 		}
-		matched, err := MatchQuestions(resolution.Result.Questions, hints, current, desired)
+		r.Questions = protocol.MergeQuestions(r.Questions, r.Result.Questions)
+		matched, err := MatchQuestions(r.Result.Questions, hints, current, desired)
 		if err != nil {
 			return Resolution{}, err
 		}
 		if len(matched.Answers) == 0 {
-			deferred, err := classifyDeferredHints(current, desired, hints, used, options)
+			r.Deferred, err = classifyDeferredHints(current, desired, hints, used, r.Answers, options)
 			if err != nil {
 				return Resolution{}, err
 			}
-			resolution.Hints = usedHints(hints, used)
-			resolution.Answers = resolution.Answers.Canonical()
-			resolution.Deferred = deferred
-			return resolution, nil
+			break
 		}
 		for index := range matched.Used {
 			used[index] = true
 		}
-		resolution.Answers.Answers = append(resolution.Answers.Answers, matched.Answers...)
-		resolution.Result, err = graphplan.Build(current, desired, resolution.Answers, options)
+		r.Answers.Answers = append(r.Answers.Answers, matched.Answers...)
+		r.Result, err = graphplan.Build(current, desired, r.Answers, options)
 		if err != nil {
 			return Resolution{}, err
 		}
 	}
-	return Resolution{}, fmt.Errorf("semantic hint planning did not converge")
+	if r.Result.Status != protocol.NeedsInput {
+		if err := rejectUnused(hints, used, current, desired, options); err != nil {
+			return Resolution{}, err
+		}
+	}
+	r.Hints = usedHints(hints, used)
+	r.Answers = r.Answers.Canonical()
+	return r, nil
 }
 
-func classifyDeferredHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, used map[int]bool, options graphplan.Options) ([]protocol.Hint, error) {
+func classifyDeferredHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, used map[int]bool, answers protocol.Answers, options graphplan.Options) ([]protocol.Hint, error) {
 	var deferred []protocol.Hint
 	var impossible []string
 	for index, hint := range hints {
 		if used[index] {
 			continue
 		}
-		reachable, err := hintReachable(current, desired, hint, options)
+		reachable, err := hintReachable(current, desired, hint, answers, options)
 		if err != nil {
 			return nil, err
 		}
@@ -106,23 +114,11 @@ func classifyDeferredHints(current, desired *pgschema.Snapshot, hints []protocol
 	return deferred, nil
 }
 
-// DeferredHints validates that each supplied hint can be reached after one or
-// more currently unanswered dependency-ordered questions. It never consumes or
-// receipts those hints.
-func DeferredHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, options graphplan.Options) ([]protocol.Hint, error) {
-	return classifyDeferredHints(current, desired, hints, map[int]bool{}, options)
-}
-
 // hintReachable explores dependency-ordered public choices without accepting
 // any of them. It is used only to distinguish a valid later hint from an
 // impossible one; deferred hints are not added to the answer receipt.
-func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, options graphplan.Options) (bool, error) {
-	type state struct{ answers protocol.Answers }
-	initial, err := graphplan.Build(current, desired, protocol.Answers{}, options)
-	if err != nil {
-		return false, err
-	}
-	queue := []state{{answers: protocol.Answers{CurrentFingerprint: initial.CurrentFingerprint, DesiredFingerprint: initial.DesiredFingerprint}}}
+func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, answers protocol.Answers, options graphplan.Options) (bool, error) {
+	queue := []protocol.Answers{answers}
 	seen := make(map[string]bool)
 	for len(queue) > 0 {
 		if len(seen) > 1024 {
@@ -130,13 +126,13 @@ func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, op
 		}
 		currentState := queue[0]
 		queue = queue[1:]
-		keyBytes, _ := json.Marshal(currentState.answers.Answers)
+		keyBytes, _ := json.Marshal(currentState.Canonical().Answers)
 		key := string(keyBytes)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		plan, err := graphplan.Build(current, desired, currentState.answers, options)
+		plan, err := graphplan.Build(current, desired, currentState, options)
 		if err != nil {
 			return false, err
 		}
@@ -155,26 +151,27 @@ func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, op
 			if err != nil {
 				return false, err
 			}
-			for _, choice := range choices {
-				answer, err := MatchQuestions([]protocol.Question{question}, []protocol.Hint{choice.Hint}, current, desired)
-				if err != nil || len(answer.Answers) != 1 {
+			for i, choice := range choices {
+				answer := answerForChoice(question, question.Choices[i], choice.Hint)
+				// Two hypothetical renames cannot share a destination. Other
+				// branches may still reach the requested hint.
+				if choice.Hint.Kind == "rename" && slices.ContainsFunc(currentState.Answers, func(previous protocol.Answer) bool {
+					return previous.Kind == answer.Kind && previous.Value == answer.Value
+				}) {
 					continue
 				}
-				next := currentState.answers
-				next.Answers = append(append([]protocol.Answer(nil), currentState.answers.Answers...), answer.Answers[0])
-				queue = append(queue, state{answers: next})
+				next := currentState
+				next.Answers = append(slices.Clone(currentState.Answers), answer)
+				queue = append(queue, next)
 			}
 		}
 	}
 	return false, nil
 }
 
-// ApplyIdentityHints validates the source and desired endpoints of explicit
-// identity assertions before they influence graph rename candidacy. It returns
-// the consumed hint indices so every accepted assertion remains receipted and
-// unused assertions still fail planning.
-func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, options *graphplan.Options) (map[int]bool, error) {
-	used := make(map[int]bool)
+// ApplyIdentityHints widens the candidates. Only a matching planner
+// question can consume an assertion and put it in the receipt.
+func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, options *graphplan.Options) error {
 	for index, hint := range hints {
 		if hint.Kind == "rename" && hint.Object == "column" {
 			from := pgschema.Column{Table: pgschema.Table{Schema: hint.From[0], Name: hint.From[1]}.ObjectID(), Name: hint.From[2]}.ObjectID()
@@ -184,10 +181,10 @@ func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hi
 			fromColumn, fromIsColumn := fromObject.(pgschema.Column)
 			toColumn, toIsColumn := toObject.(pgschema.Column)
 			if !fromOK || !fromIsColumn {
-				return nil, fmt.Errorf("column rename hint %d source %s is absent from the current schema", index+1, from)
+				return fmt.Errorf("column rename hint %d source %s is absent from the current schema", index+1, from)
 			}
 			if !toOK || !toIsColumn {
-				return nil, fmt.Errorf("column rename hint %d target %s is absent from the desired schema", index+1, to)
+				return fmt.Errorf("column rename hint %d target %s is absent from the desired schema", index+1, to)
 			}
 			if fromColumn.Table != toColumn.Table {
 				// Cross-table movement is not column identity. Leave the hint for
@@ -202,27 +199,25 @@ func ApplyIdentityHints(current, desired *pgschema.Snapshot, hints []protocol.Hi
 				continue
 			}
 			options.IdentityHints = append(options.IdentityHints, hint)
-			used[index] = true
 			continue
 		}
 		if hint.Kind != "identity" {
 			continue
 		}
 		if hint.Object != "table" {
-			return nil, fmt.Errorf("identity hint %d has unsupported object %q", index+1, hint.Object)
+			return fmt.Errorf("identity hint %d has unsupported object %q", index+1, hint.Object)
 		}
 		from := pgschema.Table{Schema: hint.From[0], Name: hint.From[1]}.ObjectID()
 		to := pgschema.Table{Schema: hint.To[0], Name: hint.To[1]}.ObjectID()
 		if _, ok := current.Object(from); !ok {
-			return nil, fmt.Errorf("identity hint %d source %s is absent from the current schema", index+1, from)
+			return fmt.Errorf("identity hint %d source %s is absent from the current schema", index+1, from)
 		}
 		if _, ok := desired.Object(to); !ok {
-			return nil, fmt.Errorf("identity hint %d target %s is absent from the desired schema", index+1, to)
+			return fmt.Errorf("identity hint %d target %s is absent from the desired schema", index+1, to)
 		}
 		options.IdentityHints = append(options.IdentityHints, hint)
-		used[index] = true
 	}
-	return used, nil
+	return nil
 }
 
 // Unneeded reports whether a drop hint names an index that the plan removes
@@ -261,24 +256,5 @@ func usedHints(hints []protocol.Hint, used map[int]bool) []protocol.Hint {
 		}
 	}
 	result, _ = protocol.CanonicalHints(result)
-	return result
-}
-
-func mergeQuestions(first, second []protocol.Question) []protocol.Question {
-	result := append([]protocol.Question(nil), first...)
-	seen := make(map[string]bool, len(result))
-	for _, question := range result {
-		seen[question.Kind+":"+question.Key] = true
-	}
-	for _, question := range second {
-		id := question.Kind + ":" + question.Key
-		if !seen[id] {
-			result = append(result, question)
-			seen[id] = true
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Kind+":"+result[i].Key < result[j].Kind+":"+result[j].Key
-	})
 	return result
 }

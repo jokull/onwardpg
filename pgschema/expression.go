@@ -115,6 +115,17 @@ func sameChainGroup(operand, keyword, other string) bool {
 	return topLevelWord(inside, keyword) && !topLevelWord(inside, other)
 }
 
+// StripOuterParentheses removes only parentheses enclosing the entire
+// PostgreSQL-deparsed expression. Quoted identifiers and literals can
+// themselves contain unmatched parentheses.
+func StripOuterParentheses(expression string) string {
+	value := strings.TrimSpace(expression)
+	for len(value) >= 2 && value[0] == '(' && value[len(value)-1] == ')' && balancedGroup(value[1:len(value)-1]) {
+		value = strings.TrimSpace(value[1 : len(value)-1])
+	}
+	return value
+}
+
 // balancedGroup reports whether text never closes more parentheses than it
 // opened, so (text) is one group rather than (a) AND (b).
 func balancedGroup(text string) bool {

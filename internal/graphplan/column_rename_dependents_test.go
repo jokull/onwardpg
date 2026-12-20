@@ -175,8 +175,8 @@ func TestRenameIdentifierTokensAppliesRenamesInOnePass(t *testing.T) {
 // a desired upper(upper) is a real index change that must still be planned.
 func TestColumnRenameDoesNotRewriteFunctionOrTypeNames(t *testing.T) {
 	renames := map[string]string{"lower": "upper", "text": "body"}
-	got := renameIdentifierTokens(`(lower(lower) || (text)::text || "lower" ("text"))`, renames)
-	if want := `(lower(upper) || (body)::text || "lower" ("body"))`; got != want {
+	got := renameIdentifierTokens(`(lower(lower) || (text)::text || "lower" ("text") || text::app.text || "text"::"app"."text")`, renames)
+	if want := `(lower(upper) || (body)::text || "lower" ("body") || body::app.text || "body"::"app"."text")`; got != want {
 		t.Fatalf("renameIdentifierTokens = %q, want %q", got, want)
 	}
 	table := pgschema.Table{Schema: "app", Name: "words"}.ObjectID()

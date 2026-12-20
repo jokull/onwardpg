@@ -8,6 +8,26 @@ import (
 	"github.com/jokull/onwardpg/pgschema"
 )
 
+func TestUnsupportedPlanDoesNotRetainPartialReconciliations(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	before := pgschema.Column{Table: table.ObjectID(), Name: "age", Type: "text"}
+	after := before
+	after.Type = "integer"
+	required := pgschema.Column{Table: table.ObjectID(), Name: "status", Type: "text", NotNull: true}
+	current := snapshotForTest(t, table, before)
+	desired := snapshotForTest(t, table, after, required)
+	plan := buildForTest(t, current, desired, []protocol.Answer{
+		{Kind: "type_change", Key: after.ObjectID().String(), Value: "split_plan"},
+		{Kind: "reconcile_contract", Key: required.ObjectID().String(), Value: "assert_only"},
+	}, Options{})
+	if plan.Status != protocol.Unsupported || len(plan.Guidance) == 0 || len(plan.Unsupported) == 0 {
+		t.Fatalf("missing split-plan guidance: %#v", plan)
+	}
+	if len(plan.Statements)+len(plan.Batches)+len(plan.ContractGates)+len(plan.Reconciliations)+len(plan.Operations) != 0 {
+		t.Fatalf("unsupported plan retained work: %#v", plan)
+	}
+}
+
 func TestContractReconciliationAssertOnlyCreatesOrderedGates(t *testing.T) {
 	current, desired := checkReconciliationSnapshots(t)
 	pending, err := Build(current, desired, protocol.Answers{}, Options{})
@@ -406,4 +426,32 @@ func TestUniqueKeyImpliedByPrimaryKeyNeedsNoGate(t *testing.T) {
 			t.Fatalf("a unique key the primary key does not imply still needs reconciliation: %#v", result)
 		}
 	})
+}
+
+func TestBuildConstraintCommentsDoNotRequireDataDecisions(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	for _, kind := range []pgschema.ConstraintType{pgschema.ConstraintCheck, pgschema.ConstraintForeign, pgschema.ConstraintPrimary} {
+		before := pgschema.Constraint{Table: table.ObjectID(), Name: "rule", Type: kind, Validated: true}
+		after := before
+		after.Comment = stringPointer("only a comment")
+		result := buildForTest(t, snapshotForTest(t, table, before), snapshotForTest(t, table, after), nil, Options{})
+		if result.Status != protocol.Planned || len(result.ContractGates) != 0 || len(result.Statements) != 1 || result.Statements[0].SQL != `COMMENT ON CONSTRAINT "rule" ON "app"."orders" IS 'only a comment';` {
+			t.Errorf("%s comment should stand alone: %s, %s", kind, result.Status, joinSQL(result))
+		}
+	}
+}
+
+func TestBuildConstraintStagesValidationEvenWithClauseWordsInALiteral(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	column := pgschema.Column{Table: table.ObjectID(), Name: "status", Type: "text"}
+	expression := "status <> 'x NOT VALID y NOT ENFORCED z VALIDATE CONSTRAINT'"
+	check := pgschema.Constraint{Table: table.ObjectID(), Name: "rule", Type: pgschema.ConstraintCheck, Validated: true,
+		Definition: "CHECK (" + expression + ")", CheckExpression: expression}
+	result := buildForTest(t, snapshotForTest(t, table, column), snapshotForTest(t, table, column, check),
+		[]protocol.Answer{{Kind: "reconcile_contract", Key: check.ObjectID().String(), Value: "assert_only"}}, Options{})
+	if result.Status != protocol.Planned || len(result.Statements) != 3 || !strings.HasSuffix(result.Statements[0].SQL, check.Definition+" NOT VALID;") ||
+		result.Statements[0].ContractDisposition != "write_fence" || !strings.HasPrefix(result.Statements[1].SQL, "DO ") ||
+		result.Statements[2].ContractDisposition != "gated_restoration" {
+		t.Fatalf("expected fence, assertion and gated validation, got %s %v: %s", result.Status, result.Unsupported, joinSQL(result))
+	}
 }

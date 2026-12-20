@@ -78,6 +78,7 @@ CREATE TABLE "` + schemaName + `".orders (
   external_id bigint NOT NULL DEFAULT nextval('"` + schemaName + `".orders_external_id_seq'::regclass),
   state "` + schemaName + `".state NOT NULL DEFAULT 'open',
   note text,
+  label text DEFAULT ('(' || now()::text) || (now()::text || ')'),
   sort_key text COLLATE "C",
   CONSTRAINT orders_pkey PRIMARY KEY (id)
 );
@@ -2290,6 +2291,11 @@ COMMENT ON CONSTRAINT orders_account_fkey ON "` + orderSchema + `".orders IS 'pr
 		}
 	}
 	for _, statement := range plan.Statements {
+		for _, name := range []string{"accounts_pkey", "orders_account_fkey"} {
+			if strings.Contains(statement.SQL, "CONSTRAINT "+quote(name)) && !strings.HasSuffix(statement.TransitionID, ":"+name) {
+				t.Errorf("wrong owner %q for %s", statement.TransitionID, statement.SQL)
+			}
+		}
 		if !containsString(statement.Hazards, "continuous_constraint_replacement") {
 			continue
 		}

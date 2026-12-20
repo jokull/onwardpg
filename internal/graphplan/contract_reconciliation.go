@@ -27,7 +27,6 @@ type reconciliationDecision struct {
 	Strategy         string
 	Work             *protocol.ManualWork
 	ScopeFingerprint string
-	GateIDs          []string
 }
 
 // reconciliationSpecForChange identifies desired enforcement which can reject
@@ -64,6 +63,8 @@ func reconciliationSpecForChange(item change.Change, current, desired *pgschema.
 		}
 		if before, ok := item.Before.(pgschema.Constraint); ok {
 			switch {
+			case sameConstraintExceptComment(before, after):
+				return reconciliationSpec{}, false
 			case before.Type == pgschema.ConstraintCheck && after.Type == pgschema.ConstraintCheck:
 				if classifyCheckAcceptanceWithSnapshots(before, after, current, desired) == checkAcceptanceWider && before.Validated {
 					return reconciliationSpec{}, false
@@ -326,19 +327,30 @@ func writerAttestationGate(currentFingerprint, desiredFingerprint string) protoc
 func inlineBooleanAssertion(gate protocol.ContractGate, transitionID string) protocol.Statement {
 	query := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(gate.BooleanSQL), ";"))
 	message := literal("onwardpg contract gate failed: " + gate.ID)
-	sql := "DO $onwardpg$ BEGIN IF NOT COALESCE((" + query + "), false) THEN RAISE EXCEPTION " + message + "; END IF; END $onwardpg$;"
+	sql := "DO " + plpgsqlBody(" BEGIN IF NOT COALESCE(("+query+"), false) THEN RAISE EXCEPTION "+message+"; END IF; END ")
 	return protocol.Statement{
 		SQL: sql, Phase: protocol.PhaseContract, Safety: "review", Hazards: []string{"contract_data_assertion", "table_scan_possible"},
 		NonTransactional: false, TransitionID: transitionID, StatementTimeoutMS: 1200000, LockTimeoutMS: 3000,
 	}
 }
 
-func applyReconciliation(statements []protocol.Statement, decision reconciliationDecision, gates []protocol.ContractGate) []protocol.Statement {
+// Bind each decision once, at the statement that restores enforcement.
+// Decisions left in the map after rendering block the plan.
+func (d decisions) reconcile(plan *protocol.Result, id pgschema.ID, statements []protocol.Statement) []protocol.Statement {
+	decision, ok := d.reconciliation[id]
+	if !ok {
+		return statements
+	}
+	gates, receipt := buildReconciliationGates(decision)
 	if len(gates) == 0 {
 		return statements
 	}
+	// A coordinated key swap can carry multiple independent transitions.
+	belongs := func(item protocol.Statement) bool {
+		return item.TransitionID == "" || item.TransitionID == decision.Spec.TransitionID
+	}
 	for index := range statements {
-		if restoresContractEnforcement(strings.ToUpper(statements[index].SQL)) {
+		if belongs(statements[index]) && restoresContractEnforcement(enforcementKeywords(statements[index].SQL)) {
 			statements[index].Phase = protocol.PhaseContract
 		}
 	}
@@ -348,13 +360,13 @@ func applyReconciliation(statements []protocol.Statement, decision reconciliatio
 		targetConstraint = "ADD CONSTRAINT " + quote(decision.Spec.DesiredObject.Part)
 	}
 	for index, item := range statements {
-		if item.Phase != protocol.PhaseContract {
+		if item.Phase != protocol.PhaseContract || !belongs(item) {
 			continue
 		}
 		if insertion == -1 {
 			insertion = index
 		}
-		if strings.Contains(item.SQL, "ADD CONSTRAINT") && strings.Contains(item.SQL, "NOT VALID") && (targetConstraint == "" || strings.Contains(item.SQL, targetConstraint)) {
+		if strings.Contains(item.SQL, "ADD CONSTRAINT") && containsNotValid(item.SQL) && (targetConstraint == "" || strings.Contains(item.SQL, targetConstraint)) {
 			insertion = index + 1
 			break
 		}
@@ -362,6 +374,9 @@ func applyReconciliation(statements []protocol.Statement, decision reconciliatio
 	if insertion == -1 {
 		return statements
 	}
+	delete(d.reconciliation, id)
+	plan.ContractGates = append(plan.ContractGates, gates...)
+	plan.Reconciliations = append(plan.Reconciliations, receipt)
 	inserted := make([]protocol.Statement, 0, 1+len(gates))
 	var externalGateIDs []string
 	for _, gate := range gates {
@@ -370,30 +385,26 @@ func applyReconciliation(statements []protocol.Statement, decision reconciliatio
 		}
 	}
 	if decision.Work != nil {
-		manual := manualWorkStatementPhase(*decision.Work, protocol.PhaseContract, "contract_reconciliation", "data_movement", "post_drain_writers_required")
-		manual.RequiresGates = unionStrings(manual.RequiresGates, externalGateIDs)
-		inserted = append(inserted, manual)
+		inserted = append(inserted, manualWorkStatements(*decision.Work, protocol.PhaseContract, "contract_reconciliation", "data_movement", "post_drain_writers_required")...)
 	}
 	for _, gate := range gates {
 		if gate.BooleanSQL == "" {
 			continue
 		}
-		assertion := inlineBooleanAssertion(gate, decision.Spec.TransitionID)
-		assertion.RequiresGates = unionStrings(assertion.RequiresGates, externalGateIDs)
-		inserted = append(inserted, assertion)
+		inserted = append(inserted, inlineBooleanAssertion(gate, decision.Spec.TransitionID))
 	}
 	result := make([]protocol.Statement, 0, len(statements)+len(inserted))
 	result = append(result, statements[:insertion]...)
 	result = append(result, inserted...)
 	result = append(result, statements[insertion:]...)
 	for index := range result {
-		if result[index].Phase != protocol.PhaseContract {
+		if result[index].Phase != protocol.PhaseContract || !belongs(result[index]) {
 			continue
 		}
 		result[index].TransitionID = decision.Spec.TransitionID
 		result[index].RequiresGates = unionStrings(result[index].RequiresGates, externalGateIDs)
 		if index >= insertion+len(inserted) {
-			result[index].RequiresGates = unionStrings(result[index].RequiresGates, decision.GateIDs)
+			result[index].RequiresGates = unionStrings(result[index].RequiresGates, receipt.GateIDs)
 		}
 	}
 	return result
@@ -422,8 +433,8 @@ func markContractEnforcementDispositions(result *protocol.Result) []string {
 		if statement.Phase != protocol.PhaseContract {
 			continue
 		}
-		upper := strings.ToUpper(statement.SQL)
-		if strings.Contains(upper, "ADD CONSTRAINT") && strings.Contains(upper, "NOT VALID") {
+		upper := enforcementKeywords(statement.SQL)
+		if strings.Contains(upper, "ADD CONSTRAINT") && containsNotValid(upper) {
 			statement.ContractDisposition = "write_fence"
 			continue
 		}
@@ -463,7 +474,7 @@ func markContractEnforcementDispositions(result *protocol.Result) []string {
 		if statement.ContractDisposition == "" && strings.Contains(upper, " USING INDEX ") {
 			statement.ContractDisposition = "catalog_proven_index"
 		}
-		if statement.ContractDisposition == "" && strings.HasPrefix(strings.TrimSpace(upper), "CREATE UNIQUE INDEX CONCURRENTLY \"ONWARDPG_TMPIDX_") {
+		if statement.ContractDisposition == "" && strings.HasPrefix(statement.SQL, "CREATE UNIQUE INDEX CONCURRENTLY \"onwardpg_tmpidx_") {
 			// Reserved replacement indexes are built while the old unique or
 			// primary constraint is still live. PostgreSQL's existing
 			// enforcement proves their input duplicate-free.
@@ -477,6 +488,22 @@ func markContractEnforcementDispositions(result *protocol.Result) []string {
 		}
 	}
 	return unsupported
+}
+
+// A quoted name, CHECK literal or assertion body cannot restore enforcement.
+func enforcementKeywords(sql string) string {
+	var out strings.Builder
+	out.Grow(len(sql))
+	for i := 0; i < len(sql); {
+		if end := skipSQLProtectedText(sql, i); end > i {
+			out.WriteByte(' ')
+			i = end
+			continue
+		}
+		out.WriteByte(sql[i])
+		i++
+	}
+	return strings.ToUpper(out.String())
 }
 
 func restoresContractEnforcement(upperSQL string) bool {

@@ -168,10 +168,6 @@ func Run(ctx context.Context, input Input) (Report, error) {
 	if err := source.ValidateIgnoreSelectors(input.Ignores, observed, desired); err != nil {
 		return Report{}, err
 	}
-	report.ObservedFingerprint, err = graphplan.Fingerprint(observed, input.Options)
-	if err != nil {
-		return Report{}, err
-	}
 	report.DesiredFingerprint, err = graphplan.Fingerprint(desired, input.Options)
 	if err != nil {
 		return Report{}, err
@@ -188,11 +184,8 @@ func Run(ctx context.Context, input Input) (Report, error) {
 	if err != nil {
 		return Report{}, fmt.Errorf("plan verification residual: %w", err)
 	}
-	equivalent, err := graphplan.Equivalent(observed, desired, input.Options)
-	if err != nil {
-		return Report{}, fmt.Errorf("compare verification result with planner equivalence: %w", err)
-	}
-	converged := equivalent && residual.Status == protocol.Planned && len(residual.Statements) == 0
+	report.ObservedFingerprint = residual.CurrentFingerprint
+	converged := report.ObservedFingerprint == report.DesiredFingerprint && residual.Status == protocol.Planned && len(residual.Statements) == 0
 	outwardResidual := residualForReport(residual, converged)
 	report.Residual = &outwardResidual
 	if len(report.RemainingPhases) > 0 {

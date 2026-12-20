@@ -930,6 +930,38 @@ func TestBuildSelectivelyIgnoresExtensionVersionUpdates(t *testing.T) {
 	}
 }
 
+func TestFingerprintNormalizesOnlySelectedVersions(t *testing.T) {
+	snapshot := func(version string) *pgschema.Snapshot {
+		schema := pgschema.Schema{Name: "app"}
+		extension := pgschema.Extension{Schema: schema.Name, Name: "pgcrypto", Version: version}
+		graph := snapshotForTest(t, schema, extension)
+		if err := graph.AddDependency(extension.ObjectID(), schema.ObjectID()); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.AddIgnored("ignored"); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.AddUnsupported("unsupported"); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	original := snapshot("1.3")
+	for _, version := range []string{"", "1.3"} {
+		var options Options
+		if version == "" {
+			options.IgnoreExtensionVersions = []string{"pgcrypto"}
+		}
+		want, err := snapshot(version).Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Fingerprint(original, options); err != nil || got != want {
+			t.Fatalf("version %q: fingerprint = %q, %v, want %q", version, got, err, want)
+		}
+	}
+}
+
 func TestBuildRendersExtensionSchemaMove(t *testing.T) {
 	current, desired := pgschema.New(), pgschema.New()
 	before := pgschema.Extension{Schema: "old_schema", Name: "pgcrypto", Version: "1.3"}
@@ -1071,8 +1103,16 @@ func TestBuildRequiresFingerprintBoundManualContractForPartitionReconfiguration(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if planned.Status != protocol.Planned || len(planned.Statements) != 1 || planned.Statements[0].Phase != protocol.PhaseContract || planned.Statements[0].Manual == nil || len(planned.Batches) != 1 || planned.Batches[0].Transactional {
-		t.Fatalf("expected a manual planned statement, got %#v", planned)
+	if planned.Status != protocol.Planned || len(planned.Statements) != 2 || len(planned.Batches) != 2 {
+		t.Fatalf("expected one nontransactional batch per entry, got %s with %d batches", planned.Status, len(planned.Batches))
+	}
+	for i, batch := range planned.Batches {
+		item := planned.Statements[i]
+		if batch.Transactional || len(batch.Statements) != 1 || batch.Statements[0].ID != item.ID ||
+			item.Phase != protocol.PhaseContract || item.Manual == nil || len(item.Manual.Statements) != 1 ||
+			item.Manual.Statements[0] != answers.Answers[0].Manual.Statements[i] || len(item.Manual.VerificationSQL) != i {
+			t.Fatalf("nontransactional entry %d = %#v", i, item)
+		}
 	}
 }
 
@@ -1478,6 +1518,75 @@ func TestBuildSchemaQualifierOverridesSingleSchemaAndPreservesLiterals(t *testin
 	}
 }
 
+func TestBuildSchemaQualifierFollowsRenameWorkWithoutMutatingAnswers(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	before := pgschema.Column{Table: table.ObjectID(), Name: "old", Type: "text", Position: 1}
+	after := before
+	after.Name = "new"
+	current, desired := snapshotForTest(t, table, before), snapshotForTest(t, table, after)
+	const sql = `UPDATE APP /* owner */ . orders SET "new" = "old" WHERE id = :id;`
+	work := &protocol.ManualWork{
+		Summary: "copy each row", ExecutionMode: protocol.ManualOperatorBatched,
+		ProgressKey: "id", IdempotencyNotes: "copy the same value",
+		Statements: []string{sql}, VerificationSQL: []string{"SELECT true;"},
+	}
+	key := before.ObjectID().String()
+	qualifier := "tenant"
+	answers := []protocol.Answer{
+		{Kind: "rename_column", Key: key, Value: after.ObjectID().String()},
+		{Kind: "rename_backfill_strategy", Key: key, Value: "manual_sql"},
+		{Kind: "rename_backfill", Key: key, Value: "provided", Manual: work},
+	}
+	options := Options{SchemaQualifier: &qualifier}
+	result := buildForTest(t, current, desired, answers, options)
+	if result.Status != protocol.Planned || len(result.Operations) != 1 || len(result.Reconciliations) != 1 {
+		t.Fatalf("batched rename = %#v", result)
+	}
+	operation := result.Operations[0]
+	if strings.Contains(joinSQL(result), `"app".`) || !strings.Contains(joinSQL(result), `DO $onwardpg$ BEGIN IF EXISTS (SELECT 1 FROM "tenant"."orders"`) {
+		t.Errorf("wrong schema in phase SQL: %s", joinSQL(result))
+	}
+	if !strings.Contains(operation.BatchTemplate[0], `UPDATE "tenant" /* owner */ . orders`) ||
+		!strings.Contains(operation.CompletionSQL, `FROM "tenant"."orders"`) ||
+		operation.BatchTemplate[0] != result.Reconciliations[0].Work.Statements[0] ||
+		operation.CompletionSQL != gateByKind(t, result.ContractGates, "manual_reconciliation").BooleanSQL {
+		t.Errorf("operation and gate must use the same target: %#v", operation)
+	}
+	if work.Statements[0] != sql {
+		t.Fatalf("rewrote caller's backfill: %v", work.Statements)
+	}
+	work.Statements[0] = `DO $$ BEGIN UPDATE app.orders SET "new" = "old"; END $$;`
+	plan, err := Build(current, desired, protocol.Answers{
+		CurrentFingerprint: result.CurrentFingerprint, DesiredFingerprint: result.DesiredFingerprint, Answers: answers,
+	}, options)
+	if err == nil || !strings.Contains(err.Error(), "body") || len(plan.Operations) != 0 {
+		t.Fatalf("unsafe backfill block: %v, err %v", plan.Operations, err)
+	}
+}
+
+func TestBuildSchemaQualifierRejectsOpaqueWritesToTheSource(t *testing.T) {
+	qualifier := "tenant"
+	for _, body := range []string{`$function$DELETE FROM app.orders$function$`, `'DELETE FROM "app".orders'`} {
+		routine := pgschema.Routine{Schema: "app", Name: "clear_orders", Kind: "function", ReturnType: "void",
+			Definition: "CREATE OR REPLACE FUNCTION app.clear_orders() RETURNS void LANGUAGE sql AS " + body}
+		plan, err := Build(pgschema.New(), snapshotForTest(t, routine), protocol.Answers{}, Options{SchemaQualifier: &qualifier})
+		if err == nil || !strings.Contains(err.Error(), "body") || len(plan.Statements) != 0 {
+			t.Errorf("unsafe body in qualified routine: %s, err %v", joinSQL(plan), err)
+		}
+	}
+}
+
+func TestBuildSchemaQualifierKeepsDottedNamesAndQuotedTextIntact(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "events"}
+	value := `$tag$app.event$tag$ || $$app.event$$ || E'it\'s app.event' /* /* nested */ app.event */`
+	column := pgschema.Column{Table: table.ObjectID(), Name: "app.event", Type: "text", Default: &value}
+	qualifier := "tenant"
+	result := buildForTest(t, pgschema.New(), snapshotForTest(t, table, column), nil, Options{SchemaQualifier: &qualifier})
+	if sql := joinSQL(result); !strings.Contains(sql, `CREATE TABLE "tenant"."events" ("app.event" text DEFAULT `+value) {
+		t.Fatalf("qualified SQL = %s", sql)
+	}
+}
+
 func TestBuildSchemaQualifierEmptyEmitsUnqualifiedNames(t *testing.T) {
 	current, desired := pgschema.New(), pgschema.New()
 	table := pgschema.Table{Schema: "app", Name: "orders"}
@@ -1637,10 +1746,29 @@ func TestSimpleNotNullCheckRecognizerIsNarrow(t *testing.T) {
 		`CHECK ((amount > 0))`,
 		`CHECK ((amount IS NOT NULL) AND (amount > 0))`,
 		`CHECK ((other IS NOT NULL))`,
+		`CHECK (("a mount" IS NOT NULL))`,
 	} {
 		if isSimpleNotNullCheck(definition, "amount") {
 			t.Fatalf("recognized non-equivalent check %q", definition)
 		}
+	}
+}
+
+func TestBuildCannotReuseNotNullCheckForADifferentQuotedColumn(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	before := pgschema.Column{Table: table.ObjectID(), Name: "amount", Type: "integer"}
+	after := before
+	after.NotNull = true
+	other := pgschema.Column{Table: table.ObjectID(), Name: "a mount", Type: "integer"}
+	check := pgschema.Constraint{
+		Table: table.ObjectID(), Name: "other_nn", Type: pgschema.ConstraintCheck,
+		Definition: `CHECK (("a mount" IS NOT NULL))`, Validated: true,
+	}
+	current := snapshotForTest(t, table, before, other, check)
+	desired := snapshotForTest(t, table, after, other, check)
+	plan := buildForTest(t, current, desired, []protocol.Answer{{Kind: "set_not_null", Key: after.ObjectID().String(), Value: "staged"}}, Options{})
+	if plan.Status != protocol.Planned || !strings.Contains(joinSQL(plan), "VALIDATE CONSTRAINT") {
+		t.Fatalf("staged amount check missing: %s", joinSQL(plan))
 	}
 }
 
@@ -1892,6 +2020,19 @@ func TestBuildStagesApplicationBackfillBeforeNotNullContract(t *testing.T) {
 	if !strings.Contains(planned.Batches[0].Statements[0].SQL, "NOT VALID") || planned.Batches[1].Statements[0].Manual == nil ||
 		!strings.Contains(planned.Batches[2].Statements[0].SQL, "DO $onwardpg$") || !strings.Contains(joinSQL(planned), "VALIDATE CONSTRAINT") {
 		t.Fatalf("backfill/contract = %#v", planned.Batches)
+	}
+	for _, work := range []*protocol.ManualWork{
+		{
+			Summary: "fill a date range", ExecutionMode: protocol.ManualOperatorBatched,
+			Statements:  []string{"UPDATE events SET occurred_on = CURRENT_DATE WHERE id BETWEEN $1 AND $2;"},
+			ProgressKey: "id", IdempotencyNotes: "repeat a range", VerificationSQL: []string{"SELECT true;"},
+		},
+		{Summary: "external job", ExecutionMode: protocol.ManualExternalAttestation, RequiredEvidence: []string{"job_report"}},
+	} {
+		strategyAnswers.Answers[1].Manual = work
+		if _, err := Build(current, desired, strategyAnswers, Options{}); err == nil || !strings.Contains(err.Error(), work.ExecutionMode) {
+			t.Errorf("phase-only backfill must reject %s, got %v", work.ExecutionMode, err)
+		}
 	}
 }
 
@@ -4452,9 +4593,30 @@ func TestBuildDropsSameNamedIndexBeforeMovingItToAnotherTable(t *testing.T) {
 	}
 }
 
+func TestUnsortedBatchesRespectManualAndPhaseBoundaries(t *testing.T) {
+	result := protocol.Result{Statements: []protocol.Statement{
+		{Phase: protocol.PhaseContract},
+		{Phase: protocol.PhaseExpand},
+		{Phase: protocol.PhaseExpand, Manual: &protocol.ManualWork{Summary: "separate job"}},
+		{Phase: protocol.PhaseExpand},
+		{Phase: protocol.PhaseContract},
+	}}
+	if err := rebuildBatches(&result, true); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"batch-contract-001", "batch-expand-001", "batch-expand-002", "batch-expand-003", "batch-contract-002"}
+	var got []string
+	for _, batch := range result.Batches {
+		got = append(got, batch.ID)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unsorted batches = %v, want %v", got, want)
+	}
+}
+
 func TestRebuildBatchesRejectsUnknownPhase(t *testing.T) {
 	result := protocol.Result{Statements: []protocol.Statement{{SQL: "SELECT 1;", Phase: "typo", Safety: "safe"}}}
-	if err := rebuildBatches(&result); err == nil {
+	if err := rebuildBatches(&result, false); err == nil {
 		t.Fatal("expected unknown phase to be rejected")
 	}
 }
@@ -4480,9 +4642,9 @@ func TestRebuildBatchesGivesEachNonTransactionalStatementItsOwnBatch(t *testing.
 		{"batch-expand-001", true, 2}, {"batch-expand-002", false, 1}, {"batch-expand-003", false, 1},
 		{"batch-contract-001", false, 1}, {"batch-contract-002", false, 1},
 	}
-	for name, rebuild := range map[string]func(*protocol.Result) error{"sorted": rebuildBatches, "unsorted": rebuildUnsortedBatches} {
+	for name, unsorted := range map[string]bool{"sorted": false, "unsorted": true} {
 		result := protocol.Result{Statements: append([]protocol.Statement(nil), statements...)}
-		if err := rebuild(&result); err != nil {
+		if err := rebuildBatches(&result, unsorted); err != nil {
 			t.Fatal(err)
 		}
 		if len(result.Batches) != len(want) {
@@ -4605,8 +4767,9 @@ func TestColumnRenamePreservesAutomaticallyRewrittenConstraint(t *testing.T) {
 }
 
 func TestRenameIdentifierTokensPreservesStrings(t *testing.T) {
-	got := renameIdentifierTokens(`CHECK ((old_name <> 'old_name') AND "old_name" IS NOT NULL)`, map[string]string{"old_name": "new_name"})
-	want := `CHECK ((new_name <> 'old_name') AND "new_name" IS NOT NULL)`
+	const suffix = ` /* old_name */ || $$old_name$$ || $q$old_name$q$ || E'it\'s old_name'`
+	got := renameIdentifierTokens(`CHECK ((old_name <> 'old_name') AND "old_name" IS NOT NULL)`+suffix, map[string]string{"old_name": "new_name"})
+	want := `CHECK ((new_name <> 'old_name') AND "new_name" IS NOT NULL)` + suffix
 	if got != want {
 		t.Fatalf("renameIdentifierTokens = %q, want %q", got, want)
 	}
@@ -4706,12 +4869,13 @@ func TestColumnRenameHandsOffUnprovenDependentViewClosure(t *testing.T) {
 func TestNormalizeRoutineCallReferencesSkipsLiteralsAndBareNames(t *testing.T) {
 	from := pgschema.Routine{Schema: "app", Name: "old_double", Signature: "v integer", Kind: "function"}
 	to := pgschema.Routine{Schema: "app", Name: "new_double", Signature: "v integer", Kind: "function"}
-	definition := "SELECT 'app.old_double(1)' AS literal, app.old_double(1) AS value, old_double(1) AS bare"
+	const suffix = `, "app.old_double(1)", $f$app.old_double(1)$f$ /* app.old_double(1) */`
+	definition := "SELECT 'app.old_double(1)' AS literal, app.old_double(1) AS value, old_double(1) AS bare" + suffix
 	got, changed := normalizeRoutineCallReferences(definition, from, to)
 	if !changed {
 		t.Fatal("expected qualified routine call to be normalized")
 	}
-	want := "SELECT 'app.old_double(1)' AS literal, app.new_double(1) AS value, old_double(1) AS bare"
+	want := "SELECT 'app.old_double(1)' AS literal, app.new_double(1) AS value, old_double(1) AS bare" + suffix
 	if got != want {
 		t.Fatalf("normalized routine references = %q, want %q", got, want)
 	}
@@ -5217,4 +5381,26 @@ func TestBuildDirectRenameBounds(t *testing.T) {
 			t.Fatalf("only the partitioned parent is renamed natively; PostgreSQL propagates it:\n%s", joined)
 		}
 	})
+}
+
+func TestMaterializedViewRebuildRejectsCyclicDependents(t *testing.T) {
+	base := pgschema.View{Schema: "app", Name: "base", Definition: "SELECT 1", Materialized: true, Populated: true}
+	next := base
+	next.Definition = "SELECT 2"
+	a := pgschema.View{Schema: "app", Name: "a", Definition: "SELECT * FROM app.b"}
+	b := pgschema.View{Schema: "app", Name: "b", Definition: "SELECT * FROM app.a"}
+	current, desired := snapshotForTest(t, base, a, b), snapshotForTest(t, next, a, b)
+	for _, snapshot := range []*pgschema.Snapshot{current, desired} {
+		for _, edge := range [][2]pgschema.View{{a, base}, {a, b}, {b, a}} {
+			if err := snapshot.AddDependency(edge[0].ObjectID(), edge[1].ObjectID()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	result := buildForTest(t, current, desired, []protocol.Answer{
+		{Kind: "rebuild_materialized_view", Key: base.ObjectID().String(), Value: "rebuild"},
+	}, Options{})
+	if result.Status != protocol.Unsupported || len(result.Statements) != 0 {
+		t.Fatalf("expected a blocked rebuild, got %s, SQL %s", result.Status, joinSQL(result))
+	}
 }

@@ -183,6 +183,42 @@ func TestPlanLoopRestackRetainsSafeEditedPocket(t *testing.T) {
 	runOK(t, ctx, workspace.Root, environment, "verify", "--target", workspace.Target, "--bundle", "required-status")
 }
 
+func TestPlanLoopRestackRetainsExternalBackfill(t *testing.T) {
+	requireAcceptance(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	const baseline = "CREATE SCHEMA app; CREATE TABLE app.accounts (id bigint PRIMARY KEY, display_name text);"
+	const feature = "CREATE SCHEMA app; CREATE TABLE app.accounts (id bigint PRIMARY KEY, full_name text);"
+	const upstream = " CREATE TABLE app.audit_log (id bigint PRIMARY KEY);"
+	workspace, upstreamRoot, env := planLoopBaseline(t, ctx, os.Getenv(acceptanceDatabaseEnv), []byte(baseline))
+	if err := workspace.WriteSchema([]byte(feature)); err != nil {
+		t.Fatal(err)
+	}
+	runOK(t, ctx, workspace.Root, env, "plan", "rename", "--target", workspace.Target, "--output", "json",
+		"--hint", `{"kind":"rename","object":"column","from":["app","accounts","display_name"],"to":["app","accounts","full_name"]}`,
+		"--hint", `{"kind":"rename_backfill","name":["app","accounts","display_name"],"strategy":"manual_sql"}`,
+		"--hint", `{"kind":"manual_sql","action":"rename_backfill","object":"column","name":["app","accounts","display_name"],"work":{"summary":"check backfill","execution_mode":"external_attestation","required_evidence":["job_report"]}}`,
+	)
+	planLoopGenerateUpstream(t, ctx, upstreamRoot, env, []byte(baseline+upstream), "upstream")
+	planLoopCopyBundle(t, upstreamRoot, workspace.Root, workspace.Target, "upstream")
+	if err := workspace.WriteSchema([]byte(feature + upstream)); err != nil {
+		t.Fatal(err)
+	}
+	after := planLoopPlainPlan(t, ctx, workspace.Root, env)
+	if after.Durable.Status != "planned" {
+		t.Fatalf("restacked rename = %#v", after.Durable)
+	}
+	operations, err := filepath.Glob(filepath.Join(workspace.BundlePath("rename"), "operations", "*.json"))
+	if err != nil || len(operations) != 1 {
+		t.Fatalf("restacked operations = %v, %v", operations, err)
+	}
+	data, err := os.ReadFile(operations[0])
+	if err != nil || !strings.Contains(string(data), `"job_report"`) {
+		t.Fatalf("lost backfill evidence requirement: %s, %v", data, err)
+	}
+	runOK(t, ctx, workspace.Root, env, "verify", "--target", workspace.Target, "--bundle", "rename")
+}
+
 func TestPlanLoopDevelopmentAheadWorkIsNotAbsorbed(t *testing.T) {
 	requireAcceptance(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)

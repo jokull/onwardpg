@@ -47,3 +47,45 @@ func TestRebindAnswersRejectsQuestionFingerprintContradiction(t *testing.T) {
 		t.Fatalf("report = %#v", report)
 	}
 }
+
+func TestRebindAnswersValidatesManualWorkLikeThePlanner(t *testing.T) {
+	question := Question{
+		Kind: "rename_backfill", Key: "column:app:users:old", Choices: []string{"provided"},
+		CurrentFingerprint: "current", DesiredFingerprint: "desired", ScopeFingerprint: "same-scope",
+	}
+	for _, tc := range []struct {
+		name  string
+		work  *ManualWork
+		carry bool
+	}{
+		{"attestation", &ManualWork{Summary: "check backfill", ExecutionMode: ManualExternalAttestation, RequiredEvidence: []string{"job_report"}}, true},
+		{"one shot", &ManualWork{Summary: "backfill", ExecutionMode: "transactional", Statements: []string{"UPDATE users SET name = old;"}}, true},
+		{"attestation with SQL", &ManualWork{Summary: "check backfill", ExecutionMode: ManualExternalAttestation, Statements: []string{"SELECT 1;"}}, false},
+		{"missing work", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := Answers{CurrentFingerprint: "current", DesiredFingerprint: "desired", Answers: []Answer{{
+				Kind: question.Kind, Key: question.Key, Value: "provided", Manual: tc.work, QuestionFingerprint: question.ScopeFingerprint,
+			}}}
+			next := question
+			next.CurrentFingerprint = "rebased"
+			report, err := RebindAnswers(previous, []Question{question}, []Question{next}, "rebased", "desired")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.carry {
+				if len(report.Answers.Answers) != 0 || len(report.Invalidated) != 1 || report.Invalidated[0].Reason != "answer_no_longer_valid" {
+					t.Fatalf("invalid work was carried: %#v", report)
+				}
+				return
+			}
+			resolver, err := report.Answers.Resolver("rebased", "desired")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, found, err := resolver.ResolveManual(next); err != nil || !found {
+				t.Fatalf("valid work lost: %#v, %v", report, err)
+			}
+		})
+	}
+}

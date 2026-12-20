@@ -1,6 +1,7 @@
 package semantichint
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -18,6 +19,26 @@ func TestResolveConsumesSemanticDropAcrossPlannerStages(t *testing.T) {
 	}
 	if resolution.Result.Status != protocol.Planned || len(resolution.Answers.Answers) != 2 || len(resolution.Questions) != 2 || len(resolution.Hints) != 1 {
 		t.Fatalf("resolution = %#v", resolution)
+	}
+}
+
+func TestResolveAcceptsTheSuggestedRangeDrop(t *testing.T) {
+	current, desired := pgschema.New(), pgschema.New()
+	if err := current.Add(pgschema.Range{Schema: "app", Name: "prices", Subtype: "numeric"}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := Resolve(current, desired, nil, graphplan.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisions, err := Decisions(pending.Result.Questions, current, desired)
+	if err != nil || len(decisions) != 1 || len(decisions[0].Choices) != 1 {
+		t.Fatalf("range decisions = %#v, %v", decisions, err)
+	}
+	hint := decisions[0].Choices[0].Hint
+	resolved, err := Resolve(current, desired, []protocol.Hint{hint}, graphplan.Options{})
+	if err != nil || resolved.Result.Status != protocol.Planned || !strings.Contains(joinResolutionSQL(resolved), `DROP TYPE "app"."prices"`) {
+		t.Fatalf("range drop using %#v = %#v, %v", hint, resolved.Result, err)
 	}
 }
 
@@ -53,7 +74,7 @@ func TestResolveWorkspaceRequiresExplicitRenameOrPreserveIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pending.Result.Status != protocol.NeedsInput || len(pending.Result.Questions) != 1 ||
-		!contains(pending.Result.Questions[0].Choices, "preserve") {
+		!slices.Contains(pending.Result.Questions[0].Choices, "preserve") {
 		t.Fatalf("workspace ambiguity = %#v", pending)
 	}
 	preserved, err := Resolve(current, desired, []protocol.Hint{{
@@ -62,7 +83,7 @@ func TestResolveWorkspaceRequiresExplicitRenameOrPreserveIntent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preserved.Result.Status != protocol.Planned || !contains(preserved.Result.Preserved, from.ObjectID().String()) ||
+	if preserved.Result.Status != protocol.Planned || !slices.Contains(preserved.Result.Preserved, from.ObjectID().String()) ||
 		strings.Contains(joinResolutionSQL(preserved), "RENAME TO") {
 		t.Fatalf("preserved workspace object = %#v", preserved)
 	}
@@ -155,6 +176,21 @@ func TestResolveDefersValidHintBehindEarlierQuestionWithoutReceiptingIt(t *testi
 	}
 }
 
+func TestResolveCannotDeferBackfillAfterRejectingRename(t *testing.T) {
+	current, desired, _ := renameFixture(t)
+	if err := current.Add(pgschema.Table{Schema: "public", Name: "obsolete"}); err != nil {
+		t.Fatal(err)
+	}
+	hints := []protocol.Hint{
+		{Kind: "drop", Object: "column", Name: []string{"public", "users", "name"}},
+		{Kind: "rename_backfill", Name: []string{"public", "users", "name"}, Strategy: "single_transaction"},
+	}
+	resolution, err := Resolve(current, desired, hints, graphplan.Options{})
+	if err == nil || !strings.Contains(err.Error(), "unused semantic hints") {
+		t.Fatalf("backfill after explicit drop: deferred %v, err %v", resolution.Deferred, err)
+	}
+}
+
 func TestResolveIdentityHintReachesTableCandidacyAndProducesManualBridge(t *testing.T) {
 	current, desired := pgschema.New(), pgschema.New()
 	from := pgschema.Table{Schema: "app", Name: "accounts"}
@@ -192,4 +228,41 @@ func joinResolutionSQL(resolution Resolution) string {
 		statements[index] = statement.SQL
 	}
 	return strings.Join(statements, "\n")
+}
+
+func TestResolveDefersBackfillWhenTwoRenamesCompeteForOneTarget(t *testing.T) {
+	current, desired, _ := renameFixture(t)
+	table := pgschema.Table{Schema: "public", Name: "users"}
+	if err := current.Add(pgschema.Column{Table: table.ObjectID(), Name: "nickname", Type: "text"}); err != nil {
+		t.Fatal(err)
+	}
+	later := protocol.Hint{Kind: "rename_backfill", Name: []string{"public", "users", "nickname"}, Strategy: "single_transaction"}
+	resolution, err := Resolve(current, desired, []protocol.Hint{later}, graphplan.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolution.Result.Status != protocol.NeedsInput || len(resolution.Deferred) != 1 || len(resolution.Answers.Answers) != 0 {
+		t.Fatalf("expected a reachable backfill with the rename still undecided, got %#v", resolution)
+	}
+}
+
+func TestResolveRejectsIdentityAssertionsWithoutARename(t *testing.T) {
+	snapshot := pgschema.New()
+	a, b := pgschema.Table{Schema: "app", Name: "a"}, pgschema.Table{Schema: "app", Name: "b"}
+	for _, obj := range []pgschema.Object{a, b,
+		pgschema.Column{Table: a.ObjectID(), Name: "code", Type: "text"},
+		pgschema.Column{Table: a.ObjectID(), Name: "id", Type: "bigint"},
+	} {
+		if err := snapshot.Add(obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, hint := range []protocol.Hint{
+		{Kind: "identity", Object: "table", From: []string{"app", "a"}, To: []string{"app", "b"}},
+		{Kind: "rename", Object: "column", From: []string{"app", "a", "code"}, To: []string{"app", "a", "id"}},
+	} {
+		if _, err := Resolve(snapshot, snapshot, []protocol.Hint{hint}, graphplan.Options{}); err == nil || !strings.Contains(err.Error(), "unused semantic hints") {
+			t.Errorf("assertion between retained %ss must be unused, got %v", hint.Object, err)
+		}
+	}
 }

@@ -111,16 +111,29 @@ func questionMap(questions []Question) (map[string]Question, error) {
 }
 
 func answerValidForQuestion(answer Answer, question Question) bool {
-	if answer.Manual != nil {
-		return answer.Value == "provided" && len(answer.Manual.Statements) > 0
+	if question.IsManual() {
+		_, err := answer.manualWork()
+		return err == nil && question.accepts(answer.Value)
 	}
-	if question.AllowsFreeform || len(question.Choices) == 0 {
-		return true
+	return answer.Manual == nil && question.accepts(answer.Value)
+}
+
+// MergeQuestions keeps the first receipt for each decision across planning stages.
+func MergeQuestions(first, second []Question) []Question {
+	result := append([]Question(nil), first...)
+	seen := make(map[string]bool, len(result))
+	for _, question := range result {
+		seen[question.Kind+":"+question.Key] = true
 	}
-	for _, choice := range question.Choices {
-		if answer.Value == choice {
-			return true
+	for _, question := range second {
+		id := question.Kind + ":" + question.Key
+		if !seen[id] {
+			result = append(result, question)
+			seen[id] = true
 		}
 	}
-	return false
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Kind+":"+result[i].Key < result[j].Kind+":"+result[j].Key
+	})
+	return result
 }

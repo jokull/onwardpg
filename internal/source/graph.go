@@ -2997,7 +2997,9 @@ WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.atts
 UNION ALL
 SELECT 'column_options:' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) || '.' || quote_ident(a.attname)
 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attoptions IS NOT NULL
+WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped
+  -- PostgreSQL stores its own attribute version alongside user options.
+  AND EXISTS (SELECT 1 FROM pg_catalog.pg_options_to_table(a.attoptions) WHERE option_name <> 'pg_attver')
   AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'
 UNION ALL
 SELECT 'access_method:' || quote_ident(a.amname)

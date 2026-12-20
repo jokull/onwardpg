@@ -43,7 +43,7 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Large-schema planner benchmark
-        run: go test ./internal/graphplan -run '^$' -bench 'BenchmarkBuildLargeAdditiveSchema/tables_1000$' -benchtime=1x -benchmem
+        run: go test ./internal/graphplan -run '^$' -bench 'BenchmarkBuild(LargeAdditiveSchema|RequiredColumns)/tables_1000$' -benchtime=1x -benchmem
       - name: Reproduce release archives
         run: |
           scripts/build-release.sh v0.0.0-ci.1 /tmp/onwardpg-release-a

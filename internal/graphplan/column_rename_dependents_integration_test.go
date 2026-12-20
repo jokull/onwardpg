@@ -189,3 +189,29 @@ func TestTableRenameWithReorderedColumnsConvergesOnPostgreSQL(t *testing.T) {
 	applyPlan(t, ctx, conn, plan)
 	assertGraphConverges(t, ctx, url, desired)
 }
+
+func TestQualifiedRenameOnlyModifiesTheTargetSchemaOnPostgreSQL(t *testing.T) {
+	const before = `CREATE SCHEMA %[1]s; CREATE TABLE %[1]s.items ("old%%$onwardpg$" text NOT NULL);`
+	const after = `CREATE SCHEMA %[1]s; CREATE TABLE %[1]s.items (value text NOT NULL);`
+	ctx, conn, _, schema, current, desired := columnRenameCatalogs(t, "onwardpg_qualified", before, after)
+	target := schema + "_tenant"
+	t.Cleanup(func() { _, _ = conn.Exec(ctx, "DROP SCHEMA IF EXISTS "+quote(target)+" CASCADE") })
+	if _, err := conn.Exec(ctx, fmt.Sprintf(before, quote(target))+"INSERT INTO "+quote(target)+".items VALUES ('kept');"); err != nil {
+		t.Fatal(err)
+	}
+	table := (pgschema.Table{Schema: schema, Name: "items"}).ObjectID()
+	key := (pgschema.Column{Table: table, Name: "old%$onwardpg$"}).ObjectID().String()
+	to := (pgschema.Column{Table: table, Name: "value"}).ObjectID().String()
+	plan := buildForTest(t, current, desired, []protocol.Answer{
+		{Kind: "rename_column", Key: key, Value: to},
+		{Kind: "rename_backfill_strategy", Key: key, Value: "single_transaction"},
+	}, Options{SchemaQualifier: &target})
+	applyPlan(t, ctx, conn, plan)
+	var value string
+	if err := conn.QueryRow(ctx, "SELECT value FROM "+quote(target)+".items").Scan(&value); err != nil || value != "kept" {
+		t.Fatalf("target row = %q, err = %v", value, err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT "old%$onwardpg$" FROM `+quote(schema)+".items"); err != nil {
+		t.Fatalf("source schema changed: %v", err)
+	}
+}

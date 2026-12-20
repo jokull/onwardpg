@@ -3,6 +3,7 @@ package change
 
 import (
 	"reflect"
+	"slices"
 	"sort"
 
 	"github.com/jokull/onwardpg/pgschema"
@@ -40,9 +41,7 @@ type Batch struct {
 // intent and is resolved by the answer protocol above this layer.
 func Between(current, desired *pgschema.Snapshot) []Change {
 	var changes []Change
-	seen := make(map[pgschema.ID]bool)
 	for _, id := range current.IDs() {
-		seen[id] = true
 		before, _ := current.Object(id)
 		after, exists := desired.Object(id)
 		switch {
@@ -53,19 +52,25 @@ func Between(current, desired *pgschema.Snapshot) []Change {
 		}
 	}
 	for _, id := range desired.IDs() {
-		if seen[id] {
+		if _, exists := current.Object(id); exists {
 			continue
 		}
 		after, _ := desired.Object(id)
 		changes = append(changes, Change{Kind: Create, ID: id, After: after})
 	}
+	Sort(changes)
+	return changes
+}
+
+// Sort keeps the same order after the planner correlates a drop and create.
+func Sort(changes []Change) {
 	sort.Slice(changes, func(i, j int) bool {
-		if changes[i].ID.String() == changes[j].ID.String() {
+		left, right := changes[i].ID.String(), changes[j].ID.String()
+		if left == right {
 			return changes[i].Kind < changes[j].Kind
 		}
-		return changes[i].ID.String() < changes[j].ID.String()
+		return left < right
 	})
-	return changes
 }
 
 func objectsEqual(before, after pgschema.Object) bool {
@@ -114,15 +119,9 @@ func Schedule(current, desired *pgschema.Snapshot, changes []Change) []Batch {
 		}
 	}
 	var batches []Batch
-	appendBatches := func(snapshot *pgschema.Snapshot, selected map[pgschema.ID]Change, reverse bool) {
-		ordered := snapshot.Batches()
-		if reverse {
-			for left, right := 0, len(ordered)-1; left < right; left, right = left+1, right-1 {
-				ordered[left], ordered[right] = ordered[right], ordered[left]
-			}
-		}
+	appendBatches := func(ordered []pgschema.Batch, selected map[pgschema.ID]Change) {
 		for _, batch := range ordered {
-			changes := make([]Change, 0, len(batch.Objects))
+			var changes []Change
 			for _, object := range batch.Objects {
 				if change, exists := selected[object.ObjectID()]; exists {
 					changes = append(changes, change)
@@ -133,8 +132,18 @@ func Schedule(current, desired *pgschema.Snapshot, changes []Change) []Batch {
 			}
 		}
 	}
-	appendBatches(desired, createsAndModifies, false)
-	appendBatches(current, currentIdentityModifies, false)
-	appendBatches(current, drops, true)
+	if len(createsAndModifies) > 0 {
+		appendBatches(desired.Batches(), createsAndModifies)
+	}
+	if len(currentIdentityModifies) > 0 || len(drops) > 0 {
+		ordered := current.Batches()
+		if len(currentIdentityModifies) > 0 {
+			appendBatches(ordered, currentIdentityModifies)
+		}
+		if len(drops) > 0 {
+			slices.Reverse(ordered)
+			appendBatches(ordered, drops)
+		}
+	}
 	return batches
 }

@@ -1,8 +1,6 @@
 package graphplan
 
 import (
-	"sort"
-
 	"github.com/jokull/onwardpg/internal/change"
 	"github.com/jokull/onwardpg/pgschema"
 )
@@ -75,19 +73,8 @@ func correlateCrossNameCheckChanges(changes []change.Change, current, desired *p
 	if len(correlated) == 0 {
 		return changes
 	}
-	result := make([]change.Change, 0, len(changes)-len(consumed)+len(correlated))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			result = append(result, item)
-		}
-	}
-	result = append(result, correlated...)
-	sort.Slice(result, func(left, right int) bool {
-		if result[left].ID.String() == result[right].ID.String() {
-			return result[left].Kind < result[right].Kind
-		}
-		return result[left].ID.String() < result[right].ID.String()
-	})
+	result := append(unconsumedChanges(changes, consumed), correlated...)
+	change.Sort(result)
 	return result
 }
 

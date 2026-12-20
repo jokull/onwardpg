@@ -203,6 +203,11 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if unsupported := unionStrings(current.Unsupported(), desired.Unsupported()); len(unsupported) > 0 {
 		return unsupportedResult(result, resolver, unsupported)
 	}
+	for _, answer := range answers.Answers {
+		if err := validateDecisionKeys(current, desired, answer.Key, answer.Value); err != nil {
+			return protocol.Result{}, err
+		}
+	}
 
 	changes := change.Between(current, desired)
 	result.Analysis = append(result.Analysis, crossTypeColumnIdentityAnalysis(changes, options.IdentityHints)...)
@@ -217,7 +222,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 			}
 		}
 	}
-	if err := validateSchemaQualifier(current, desired, changes, options.SchemaQualifier); err != nil {
+	sourceSchema, err := schemaForQualifier(current, desired, changes, options.SchemaQualifier)
+	if err != nil {
 		return protocol.Result{}, err
 	}
 	beforeDefaultNormalization := len(changes)
@@ -228,20 +234,34 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if len(changes) != beforeDefaultNormalization {
 		return unsupportedResult(result, resolver, []string{"default_equivalence_not_fingerprintable"})
 	}
-	changes, constraintRenames, constraintRenameQuestions, err := resolveConstraintRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
-	if err != nil {
-		return protocol.Result{}, err
-	}
-	if len(constraintRenameQuestions) > 0 {
+	needsInput := func(questions []protocol.Question) (protocol.Result, error) {
 		if err := resolver.ValidateAllUsed(); err != nil {
 			return protocol.Result{}, err
 		}
-		result.Status, result.Questions = protocol.NeedsInput, constraintRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
+		for index, question := range questions {
+			if err := validateDecisionKeys(current, desired, append([]string{question.Key}, question.Choices...)...); err != nil {
+				return protocol.Result{}, err
+			}
+			if question.ScopeFingerprint == "" {
+				questions[index].ScopeFingerprint = questionScopeFingerprint(question, current, desired)
+			}
+		}
+		result.Status, result.Questions = protocol.NeedsInput, questions
 		return result, nil
 	}
+	renames := &renameResolver{
+		answers: resolver, currentFingerprint: currentFingerprint, desiredFingerprint: desiredFingerprint,
+		preserveSurplus: options.PreserveSurplus,
+	}
+	changes, constraintRenames, err := resolveConstraintRenames(changes, current, desired, renames)
+	if err != nil {
+		return protocol.Result{}, err
+	}
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
+	}
 	changes = correlateCrossNameCheckChanges(changes, current, desired)
-	changes, tableRenames, tableRenameQuestions, tableRenameUnsupported, tableRenameAnalysis, err := resolveTableRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint, options.PreserveSurplus, options.IdentityHints)
+	changes, tableRenames, tableRenameUnsupported, tableRenameAnalysis, err := resolveTableRenames(changes, current, desired, renames, options.IdentityHints)
 	if err != nil {
 		return protocol.Result{}, err
 	}
@@ -249,87 +269,52 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if len(tableRenameUnsupported) > 0 {
 		return unsupportedResult(result, resolver, tableRenameUnsupported)
 	}
-	if len(tableRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, tableRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, viewRenames, viewRenameQuestions, err := resolveViewRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
+	changes, viewRenames, err := resolveViewRenames(changes, current, desired, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(viewRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, viewRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, routineRenames, routineRenameQuestions, err := resolveRoutineRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
+	changes, routineRenames, err := resolveRoutineRenames(changes, current, desired, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(routineRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, routineRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, triggerRenames, triggerRenameQuestions, err := resolveTriggerRenames(changes, resolver, currentFingerprint, desiredFingerprint)
+	changes, triggerRenames, err := resolveTriggerRenames(changes, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(triggerRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, triggerRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, enumRenames, enumRenameQuestions, err := resolveEnumRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
+	changes, enumRenames, err := resolveEnumRenames(changes, current, desired, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(enumRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, enumRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
 	changes, extensionMoves := resolveExtensionMoves(changes)
-	changes, columnRenames, columnRenameQuestions, err := resolveColumnRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint, options.DirectColumnRenames, options.PreserveSurplus, options.IdentityHints)
+	changes, columnRenames, err := resolveColumnRenames(changes, current, desired, renames, options.DirectColumnRenames, options.IdentityHints)
 	if err != nil {
 		return protocol.Result{}, err
 	}
 	result.Analysis = withoutConfirmedRenameAnalysis(result.Analysis, columnRenames)
-	if len(columnRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, columnRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, indexRenames, renameQuestions, err := resolveIndexRenames(changes, resolver, currentFingerprint, desiredFingerprint)
+	changes, indexRenames, err := resolveIndexRenames(changes, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(renameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, renameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
 	if options.PreserveSurplus {
 		changes, result.Preserved = preserveSurplus(changes)
@@ -363,13 +348,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	}
 	questions = append(questions, bridgeQuestions...)
 	if len(questions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, questions
-		scopeQuestions(result.Questions, current, desired)
 		result.Guidance = partitionReconfigurationGuidance(changes, current, desired, options)
-		return result, nil
+		return needsInput(questions)
 	}
 	var reconciliationUnsupported []string
 	for _, id := range sortedReconciliationIDs(choices.reconciliation) {
@@ -384,49 +364,17 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if len(reconciliationUnsupported) > 0 {
 		return unsupportedResult(result, resolver, reconciliationUnsupported)
 	}
-	reconciliationGates := make(map[pgschema.ID][]protocol.ContractGate, len(choices.reconciliation))
-	for _, id := range sortedReconciliationIDs(choices.reconciliation) {
-		decision := choices.reconciliation[id]
-		gates, reconciliation := buildReconciliationGates(decision)
-		decision.GateIDs = append([]string(nil), reconciliation.GateIDs...)
-		choices.reconciliation[id] = decision
-		reconciliationGates[id] = gates
-	}
 	result.Guidance = append(splitPlanGuidance(changes, columnRenames, choices), partitionReconfigurationGuidance(changes, current, desired, options)...)
 	// Contract-phase providers pull every desired dependent into contract. This
 	// preserves graph order after the final phase grouping, which otherwise
 	// places all expand work ahead of all contract work.
 	contractProviders := make(map[pgschema.ID]bool)
-	for _, move := range extensionMoves {
-		contractProviders[move.to.ObjectID()] = true
-	}
-	for _, rename := range routineRenames {
-		contractProviders[rename.to.ObjectID()] = true
-	}
-	for _, rename := range triggerRenames {
-		contractProviders[rename.to.ObjectID()] = true
-	}
-	for _, rename := range constraintRenames {
-		contractProviders[rename.to.ObjectID()] = true
-	}
-	for _, rename := range viewRenames {
-		contractProviders[rename.to.ObjectID()] = true
-	}
-	for _, rename := range enumRenames {
-		contractProviders[rename.to.ObjectID()] = true
+	movedExtensions := make(map[pgschema.ID]bool, len(extensionMoves))
+	renamedTables := make(map[pgschema.ID]bool, len(tableRenames))
+	for _, rename := range tableRenames {
+		renamedTables[rename.to.ObjectID()] = true
 	}
 	var deferredColumnRenameExpandHandoffs []protocol.Statement
-	for _, rename := range columnRenames {
-		if !rename.crossType && choices.renameStrategy[rename.from.ObjectID()] == "direct_rename" {
-			// The native rename runs in expand, so the desired name exists
-			// before deployment and its dependents need no contract promotion.
-			continue
-		}
-		contractProviders[rename.to.ObjectID()] = true
-	}
-	for _, rename := range indexRenames {
-		contractProviders[rename.to.ObjectID()] = true
-	}
 
 	// An extension schema move must precede every same-phase operation that
 	// names one of its members in the desired schema. The move itself remains a
@@ -434,88 +382,76 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	// member name. Dependent creates/modifications are therefore also contracted
 	// and retain scheduler order after this statement.
 	for _, move := range extensionMoves {
-		for _, statement := range renderExtensionMove(move) {
-			appendStatement(&result, statement)
-		}
+		movedExtensions[move.to.ObjectID()] = true
+		contractProviders[move.to.ObjectID()] = true
+		result.Statements = append(result.Statements, renderExtensionMove(move)...)
 	}
 	// These statements must precede same-phase work that refers to the desired
 	// routine identity. Trigger definitions are reapplied after a confirmed
 	// routine rename, never before the new routine name exists.
 	for _, rename := range routineRenames {
+		contractProviders[rename.to.ObjectID()] = true
 		if work, manual := choices.renameBridge[rename.from.ObjectID()]; manual {
-			appendStatement(&result, manualWorkStatement(work, "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(work, protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
-		for _, statement := range renderRoutineRename(rename) {
-			appendStatement(&result, statement)
-		}
+		result.Statements = append(result.Statements, renderRoutineRename(rename)...)
 		for _, rewrite := range rename.triggers {
-			for _, statement := range renderDependentTriggerRewrite(rewrite) {
-				appendStatement(&result, statement)
-			}
+			result.Statements = append(result.Statements, renderDependentTriggerRewrite(rewrite)...)
 		}
 	}
 	for _, rename := range triggerRenames {
-		for _, statement := range renderTriggerRename(rename) {
-			appendStatement(&result, statement)
-		}
+		contractProviders[rename.to.ObjectID()] = true
+		result.Statements = append(result.Statements, renderTriggerRename(rename)...)
 	}
 	for _, rename := range constraintRenames {
-		for _, statement := range renderConstraintRename(rename) {
-			appendStatement(&result, statement)
-		}
+		contractProviders[rename.to.ObjectID()] = true
+		result.Statements = append(result.Statements, renderConstraintRename(rename)...)
 	}
 	// Rename providers which do not have scheduled prerequisites are emitted
 	// before the scheduled graph. Phase grouping will still place their expand
 	// and contract statements correctly, while preserving provider-before-
 	// dependent order inside contract.
 	for _, rename := range indexRenames {
-		for _, statement := range renderIndexRename(rename) {
-			appendStatement(&result, statement)
-		}
+		contractProviders[rename.to.ObjectID()] = true
+		result.Statements = append(result.Statements, renderIndexRename(rename)...)
 	}
 	for _, rename := range viewRenames {
+		contractProviders[rename.to.ObjectID()] = true
 		if work, manual := choices.renameBridge[rename.from.ObjectID()]; manual {
-			appendStatement(&result, manualWorkStatement(work, "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(work, protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
-		for _, statement := range renderViewRename(rename) {
-			appendStatement(&result, statement)
-		}
+		result.Statements = append(result.Statements, renderViewRename(rename)...)
 		for _, rewrite := range rename.dependents {
-			for _, statement := range renderDependentViewRewrite(rewrite) {
-				appendStatement(&result, statement)
-			}
+			result.Statements = append(result.Statements, renderDependentViewRewrite(rewrite)...)
 		}
 		for _, rewrite := range rename.indexComments {
-			for _, statement := range renderIndexCommentRewrite(rewrite) {
-				appendStatement(&result, statement)
-			}
+			result.Statements = append(result.Statements, renderIndexCommentRewrite(rewrite)...)
 		}
 	}
 	for _, rename := range enumRenames {
-		for _, statement := range renderEnumRename(rename) {
-			appendStatement(&result, statement)
-		}
+		contractProviders[rename.to.ObjectID()] = true
+		result.Statements = append(result.Statements, renderEnumRename(rename)...)
 	}
 	for _, rename := range columnRenames {
+		// Native direct renames make the desired name available in expand.
+		if rename.crossType || choices.renameStrategy[rename.from.ObjectID()] != "direct_rename" {
+			contractProviders[rename.to.ObjectID()] = true
+		}
 		if work, manual := choices.renameBridge[rename.from.ObjectID()]; manual {
-			appendStatement(&result, manualWorkStatement(work, "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(work, protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
 		if rename.crossType {
 			if choices.typeUsing[rename.from.ObjectID()] == "split_plan" {
 				continue
 			}
-			for _, statement := range renderCrossTypeColumnTransition(rename) {
-				appendStatement(&result, statement)
-			}
+			result.Statements = append(result.Statements, renderCrossTypeColumnTransition(rename)...)
 			continue
 		}
 		if options.DirectColumnRenames {
-			for _, statement := range renderDirectColumnRename(rename) {
-				appendStatement(&result, statement)
-			}
+			result.Statements = append(result.Statements, renderDirectColumnRename(rename)...)
 			continue
 		}
 		if choices.renameStrategy[rename.from.ObjectID()] == "split_plan" {
@@ -527,9 +463,7 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 				// partition, and renaming the inherited column itself fails.
 				continue
 			}
-			for _, statement := range renderDurableDirectColumnRename(rename) {
-				appendStatement(&result, statement)
-			}
+			result.Statements = append(result.Statements, renderDurableDirectColumnRename(rename)...)
 			continue
 		}
 		strategy := choices.renameStrategy[rename.from.ObjectID()]
@@ -547,11 +481,11 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 			// created by the ordinary scheduled graph. Emit that handoff after
 			// those base providers, while leaving the contract drop/cutover/
 			// recreate sequence in its original dependency-safe position.
-			if rename.manualDependencyClosure && statement.Phase == protocol.PhaseExpand && stringIn(statement.Hazards, "dependent_view_overlap") {
+			if rename.manualDependencyClosure && statement.Phase == protocol.PhaseExpand && slices.Contains(statement.Hazards, "dependent_view_overlap") {
 				deferredColumnRenameExpandHandoffs = append(deferredColumnRenameExpandHandoffs, statement)
 				continue
 			}
-			appendStatement(&result, statement)
+			result.Statements = append(result.Statements, statement)
 		}
 		attachColumnRenameReadiness(&result, rename, strategy, work, currentFingerprint, desiredFingerprint)
 	}
@@ -574,11 +508,12 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	consumed := make(map[pgschema.ID]bool)
 	coordinatedConstraintChanges := coordinatedConstraintChangeIDs(changes, current, desired, options)
 	coordinatedDerivedChanges := coordinatedColumnDerivedChangeIDs(changes, current, desired, choices)
-	appliedReconciliations := make(map[pgschema.ID]bool, len(choices.reconciliation))
 	var dynamicUnsupported []string
-	scheduledChanges := change.Schedule(current, desired, changes)
+	var scheduledChanges []change.Batch
 	if options.UnsortedDump {
 		scheduledChanges = []change.Batch{{Changes: orderUnsortedChanges(changes, options.UnsortedOrder)}}
+	} else {
+		scheduledChanges = change.Schedule(current, desired, changes)
 	}
 	for _, scheduled := range scheduledChanges {
 		if scheduled.Cyclic {
@@ -613,35 +548,23 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 			for _, id := range consumedIDs {
 				consumed[id] = true
 			}
-			reconciliationIDs := append([]pgschema.ID{item.ID}, consumedIDs...)
-			for _, reconciliationID := range reconciliationIDs {
-				// A constraint-backed index becoming standalone renders no SQL at
-				// its ordinary graph position: dropping the constraint removes the
-				// physical index, and the replacement is appended below. Bind its
-				// reconciliation to that real CREATE INDEX statement instead.
-				if detachedIndexIDs[reconciliationID] {
-					continue
+			// Detached indexes are reconciled at their actual CREATE INDEX below.
+			if len(choices.reconciliation) > 0 {
+				for _, id := range append([]pgschema.ID{item.ID}, consumedIDs...) {
+					if !detachedIndexIDs[id] {
+						statements = choices.reconcile(&result, id, statements)
+					}
 				}
-				decision, exists := choices.reconciliation[reconciliationID]
-				if !exists || appliedReconciliations[reconciliationID] {
-					continue
-				}
-				statements = applyReconciliation(statements, decision, reconciliationGates[reconciliationID])
-				appliedReconciliations[reconciliationID] = true
-				result.ContractGates = append(result.ContractGates, reconciliationGates[reconciliationID]...)
-				result.Reconciliations = append(result.Reconciliations, protocol.Reconciliation{
-					TransitionID: decision.Spec.TransitionID, Strategy: decision.Strategy, Work: decision.Work, GateIDs: append([]string(nil), decision.GateIDs...),
-				})
 			}
 			dynamicUnsupported = append(dynamicUnsupported, unsupported...)
-			deferUntilTableRename := item.Kind != change.Drop && dependsOnTableRenameTarget(desired, item.ID, tableRenames) && !tableRenamePrerequisite(item, tableRenames)
+			deferUntilTableRename := item.Kind != change.Drop && dependsOnAny(desired, item.ID, renamedTables) && !tableRenamePrerequisite(item, tableRenames)
 			if deferUntilTableRename {
 				statements = withPhase(statements, "contract", "review", "table_rename_dependency")
 			}
-			if item.Kind != change.Drop && dependsOnMovedExtension(desired, item.ID, extensionMoves) {
+			if item.Kind != change.Drop && (movedExtensions[item.ID] || dependsOnAny(desired, item.ID, movedExtensions)) {
 				statements = withPhase(statements, "contract", "review", "extension_schema_move_dependency")
 			}
-			promoted := item.Kind != change.Drop && dependsOnContractProvider(desired, item.ID, contractProviders)
+			promoted := item.Kind != change.Drop && dependsOnAny(desired, item.ID, contractProviders)
 			if promoted {
 				statements = withPhase(statements, "contract", "review", "dependency_phase_promotion")
 			}
@@ -657,23 +580,19 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 				continue
 			}
 			for _, statement := range statements {
-				if stringIn(statement.Hazards, "after_primary_key_drop") {
+				if slices.Contains(statement.Hazards, "after_primary_key_drop") {
 					deferredPostConstraintStatements = append(deferredPostConstraintStatements, statement)
 				} else {
-					appendStatement(&result, statement)
+					result.Statements = append(result.Statements, statement)
 				}
 			}
 		}
 	}
-	for _, statement := range deferredColumnRenameExpandHandoffs {
-		appendStatement(&result, statement)
-	}
+	result.Statements = append(result.Statements, deferredColumnRenameExpandHandoffs...)
 	if len(dynamicUnsupported) > 0 {
 		return unsupportedResult(result, resolver, dynamicUnsupported)
 	}
-	for _, statement := range deferredPostConstraintStatements {
-		appendStatement(&result, statement)
-	}
+	result.Statements = append(result.Statements, deferredPostConstraintStatements...)
 	// PostgreSQL indexes share a schema-level relation namespace. A same-named
 	// index moved to another table must be dropped before its replacement is
 	// created; defer the create into the contract phase after scheduled drops.
@@ -685,17 +604,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 		if len(unsupported) > 0 {
 			return unsupportedResult(result, resolver, unsupported)
 		}
-		if decision, exists := choices.reconciliation[item.ID]; exists && !appliedReconciliations[item.ID] {
-			statements = applyReconciliation(statements, decision, reconciliationGates[item.ID])
-			appliedReconciliations[item.ID] = true
-			result.ContractGates = append(result.ContractGates, reconciliationGates[item.ID]...)
-			result.Reconciliations = append(result.Reconciliations, protocol.Reconciliation{
-				TransitionID: decision.Spec.TransitionID, Strategy: decision.Strategy, Work: decision.Work, GateIDs: append([]string(nil), decision.GateIDs...),
-			})
-		}
-		for _, statement := range withPhase(statements, "contract", "review", "index_name_collision") {
-			appendStatement(&result, statement)
-		}
+		statements = choices.reconcile(&result, item.ID, statements)
+		result.Statements = append(result.Statements, withPhase(statements, "contract", "review", "index_name_collision")...)
 	}
 	// Dropping a primary/unique constraint drops its backing index. Recreate a
 	// desired standalone index only after that contract step has run.
@@ -708,17 +618,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 			return unsupportedResult(result, resolver, unsupported)
 		}
 		statements = withPhase(statements, "contract", "review", "constraint_index_detach")
-		if decision, exists := choices.reconciliation[index.ObjectID()]; exists && !appliedReconciliations[index.ObjectID()] {
-			statements = applyReconciliation(statements, decision, reconciliationGates[index.ObjectID()])
-			appliedReconciliations[index.ObjectID()] = true
-			result.ContractGates = append(result.ContractGates, reconciliationGates[index.ObjectID()]...)
-			result.Reconciliations = append(result.Reconciliations, protocol.Reconciliation{
-				TransitionID: decision.Spec.TransitionID, Strategy: decision.Strategy, Work: decision.Work, GateIDs: append([]string(nil), decision.GateIDs...),
-			})
-		}
-		for _, statement := range statements {
-			appendStatement(&result, statement)
-		}
+		statements = choices.reconcile(&result, index.ObjectID(), statements)
+		result.Statements = append(result.Statements, statements...)
 	}
 	// A CREATE OR REPLACE VIEW can leave stored rows in a dependent
 	// materialized view stale even though the materialized-view definition has
@@ -727,34 +628,27 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	// or which data postcondition the operator requires. Emit only the reviewed,
 	// fingerprint-bound contract supplied for that work.
 	for _, id := range sortedManualWorkIDs(choices.matViewRefresh) {
-		appendStatement(&result, manualWorkStatement(choices.matViewRefresh[id], "materialized_view_refresh", "stale_materialized_view_data", "data_movement", "blocking_lock_possible"))
+		result.Statements = append(result.Statements, manualWorkStatements(choices.matViewRefresh[id], protocol.PhaseContract, "materialized_view_refresh", "stale_materialized_view_data", "data_movement", "blocking_lock_possible")...)
 	}
 	if err := resolver.ValidateAllUsed(); err != nil {
 		return protocol.Result{}, err
 	}
 	for _, rename := range tableRenames {
 		if rename.manualOnly {
-			appendStatement(&result, manualWorkStatement(choices.renameBridge[rename.from.ObjectID()], "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(choices.renameBridge[rename.from.ObjectID()], protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
 		statements, err := renderTableRename(rename)
 		if err != nil {
 			return protocol.Result{}, err
 		}
-		for _, statement := range statements {
-			appendStatement(&result, statement)
-		}
+		result.Statements = append(result.Statements, statements...)
 	}
-	for _, statement := range deferredTableRenameDependents {
-		appendStatement(&result, statement)
-	}
-	for _, statement := range deferredTableRenameSchemaDrops {
-		appendStatement(&result, statement)
-	}
-	for _, id := range sortedReconciliationIDs(choices.reconciliation) {
-		if !appliedReconciliations[id] {
-			return unsupportedResult(result, resolver, []string{"contract_reconciliation_unbound:" + choices.reconciliation[id].Spec.TransitionID})
-		}
+	result.Statements = append(result.Statements, deferredTableRenameDependents...)
+	result.Statements = append(result.Statements, deferredTableRenameSchemaDrops...)
+	if len(choices.reconciliation) > 0 {
+		id := sortedReconciliationIDs(choices.reconciliation)[0]
+		return unsupportedResult(result, resolver, []string{"contract_reconciliation_unbound:" + choices.reconciliation[id].Spec.TransitionID})
 	}
 	if statementsContainPhase(result.Statements, protocol.PhaseContract) {
 		writerGate := writerAttestationGate(currentFingerprint, desiredFingerprint)
@@ -772,27 +666,20 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	sort.Slice(result.Reconciliations, func(i, j int) bool {
 		return result.Reconciliations[i].TransitionID < result.Reconciliations[j].TransitionID
 	})
-	if options.SchemaQualifier != nil {
-		applySchemaQualifier(&result, schemaNamesForChanges(current, desired, changes), *options.SchemaQualifier)
+	if options.SchemaQualifier != nil && sourceSchema != "" {
+		if err := applySchemaQualifier(&result, sourceSchema, *options.SchemaQualifier); err != nil {
+			return protocol.Result{}, err
+		}
 	}
 	if options.UnsortedDump {
 		markUnsortedDump(&result)
-		assignStatementIDs(result.Statements)
-		if err := rebuildUnsortedBatches(&result); err != nil {
-			return protocol.Result{}, err
-		}
-	} else {
-		assignStatementIDs(result.Statements)
-		if err := rebuildBatches(&result); err != nil {
-			return protocol.Result{}, err
-		}
+	}
+	assignStatementIDs(result.Statements)
+	if err := rebuildBatches(&result, options.UnsortedDump); err != nil {
+		return protocol.Result{}, err
 	}
 	if unsupported := expandContractViolations(result.Statements); len(unsupported) > 0 {
-		result.Status = protocol.Unsupported
-		result.Unsupported = unsupported
-		result.Statements = nil
-		result.Batches = nil
-		return result, nil
+		return unsupportedResult(result, resolver, unsupported)
 	}
 	result.Status = protocol.Planned
 	for _, item := range result.Statements {
@@ -891,52 +778,25 @@ func Equivalent(current, desired *pgschema.Snapshot, options Options) (bool, err
 // Selected extension versions are normalized, while every other extension
 // attribute and graph edge remains identity-bearing.
 func Fingerprint(snapshot *pgschema.Snapshot, options Options) (string, error) {
-	selected := make(map[string]bool, len(options.IgnoreExtensionVersions))
-	for _, name := range options.IgnoreExtensionVersions {
-		selected[name] = true
+	if len(options.IgnoreExtensionVersions) == 0 {
+		return snapshot.Fingerprint()
 	}
-	normalized, err := snapshotWithNormalizedExtensionVersions(snapshot, selected)
+	normalized, err := snapshot.Project(func(object pgschema.Object) (pgschema.Object, bool) {
+		if extension, ok := object.(pgschema.Extension); ok && slices.Contains(options.IgnoreExtensionVersions, extension.Name) {
+			extension.Version = ""
+			return extension, true
+		}
+		return object, true
+	}, nil)
 	if err != nil {
 		return "", err
 	}
 	return normalized.Fingerprint()
 }
 
-func snapshotWithNormalizedExtensionVersions(source *pgschema.Snapshot, names map[string]bool) (*pgschema.Snapshot, error) {
-	result := pgschema.New()
-	for _, object := range source.Objects() {
-		if extension, ok := object.(pgschema.Extension); ok && names[extension.Name] {
-			extension.Version = ""
-			object = extension
-		}
-		if err := result.Add(object); err != nil {
-			return nil, err
-		}
-	}
-	for _, id := range source.IDs() {
-		for _, dependency := range source.Dependencies(id) {
-			if err := result.AddDependency(id, dependency); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, selector := range source.Unsupported() {
-		if err := result.AddUnsupported(selector); err != nil {
-			return nil, err
-		}
-	}
-	for _, selector := range source.Ignored() {
-		if err := result.AddIgnored(selector); err != nil {
-			return nil, err
-		}
-	}
-	return result, nil
-}
-
 func ignoredExtensionVersionEvidence(changes []change.Change, names []string) []string {
-	selected := make(map[string]bool, len(names))
-	for _, name := range names {
-		selected[name] = true
+	if len(names) == 0 {
+		return nil
 	}
 	var evidence []string
 	for _, item := range changes {
@@ -945,7 +805,7 @@ func ignoredExtensionVersionEvidence(changes []change.Change, names []string) []
 		}
 		before, beforeOK := item.Before.(pgschema.Extension)
 		after, afterOK := item.After.(pgschema.Extension)
-		if beforeOK && afterOK && before.Version != after.Version && selected[after.Name] {
+		if beforeOK && afterOK && before.Version != after.Version && slices.Contains(names, after.Name) {
 			evidence = append(evidence, "extension_version_ignored:"+after.Name)
 		}
 	}
@@ -967,103 +827,6 @@ func preserveSurplus(changes []change.Change) ([]change.Change, []string) {
 	return kept, preserved
 }
 
-// unreachableColumnPhysicalOrder identifies declarative column positions that
-// PostgreSQL cannot reach with ALTER TABLE. The planner keeps these as visible
-// compatibility evidence, while semantic equality and convergence ignore the
-// ordinal: replacing a table merely to match source-file layout would be a
-// disproportionate and dangerous migration.
-func unreachableColumnPhysicalOrder(current, desired *pgschema.Snapshot, tableRenames []renameTable, columnRenames []renameColumn) []string {
-	tableTargets := make(map[pgschema.ID]pgschema.ID)
-	for _, object := range current.Objects() {
-		table, ok := object.(pgschema.Table)
-		if !ok {
-			continue
-		}
-		if _, exists := desired.Object(table.ObjectID()); exists {
-			tableTargets[table.ObjectID()] = table.ObjectID()
-		}
-	}
-	for _, rename := range tableRenames {
-		tableTargets[rename.from.ObjectID()] = rename.to.ObjectID()
-	}
-
-	columnTargets := make(map[pgschema.ID]pgschema.ID)
-	for _, rename := range columnRenames {
-		columnTargets[rename.from.ObjectID()] = rename.to.ObjectID()
-	}
-
-	var unsupported []string
-	for currentTable, desiredTable := range tableTargets {
-		currentColumns := tableColumns(current, currentTable)
-		desiredColumns := tableColumns(desired, desiredTable)
-		if len(currentColumns) == 0 || len(desiredColumns) == 0 {
-			continue
-		}
-		positionsKnown := true
-		for _, column := range append(append([]pgschema.Column(nil), currentColumns...), desiredColumns...) {
-			if column.Position <= 0 {
-				positionsKnown = false
-				break
-			}
-		}
-		if !positionsKnown {
-			continue
-		}
-		desiredByID := make(map[pgschema.ID]pgschema.Column, len(desiredColumns))
-		for _, column := range desiredColumns {
-			desiredByID[column.ObjectID()] = column
-		}
-		matchedDesired := make(map[pgschema.ID]bool, len(currentColumns))
-		var currentRetained []pgschema.ID
-		for _, before := range currentColumns {
-			targetID, renamed := columnTargets[before.ObjectID()]
-			if !renamed {
-				targetID = pgschema.ID{Kind: pgschema.KindColumn, Schema: desiredTable.Schema, Name: desiredTable.Name, Part: before.Name}
-			}
-			if _, exists := desiredByID[targetID]; !exists {
-				continue
-			}
-			matchedDesired[targetID] = true
-			currentRetained = append(currentRetained, targetID)
-		}
-		if len(currentRetained) == 0 {
-			continue
-		}
-		var desiredRetained []pgschema.ID
-		lastRetainedPosition := 0
-		for _, after := range desiredColumns {
-			if matchedDesired[after.ObjectID()] {
-				desiredRetained = append(desiredRetained, after.ObjectID())
-				lastRetainedPosition = after.Position
-			}
-		}
-		desiredOrdinal := make(map[pgschema.ID]int, len(desiredRetained))
-		for index, id := range desiredRetained {
-			desiredOrdinal[id] = index + 1
-		}
-		for index, id := range currentRetained {
-			if index < len(desiredRetained) && desiredRetained[index] == id {
-				continue
-			}
-			after := desiredByID[id]
-			unsupported = append(unsupported, fmt.Sprintf(
-				"column_physical_order:%s.%s:retained_column:%s:current_order=%d:desired_order=%d",
-				desiredTable.Schema, desiredTable.Name, after.Name, index+1, desiredOrdinal[id],
-			))
-		}
-		for _, after := range desiredColumns {
-			if matchedDesired[after.ObjectID()] || after.Position > lastRetainedPosition {
-				continue
-			}
-			unsupported = append(unsupported, fmt.Sprintf(
-				"column_physical_order:%s.%s:inserted_column:%s:desired=%d:last_retained=%d",
-				desiredTable.Schema, desiredTable.Name, after.Name, after.Position, lastRetainedPosition,
-			))
-		}
-	}
-	return unionStrings(unsupported, nil)
-}
-
 func unsupportedResult(result protocol.Result, resolver *protocol.Resolver, unsupported []string) (protocol.Result, error) {
 	if err := resolver.ValidateAllUsed(); err != nil {
 		return protocol.Result{}, err
@@ -1071,179 +834,8 @@ func unsupportedResult(result protocol.Result, resolver *protocol.Resolver, unsu
 	result.Status = protocol.Unsupported
 	result.Unsupported = unionStrings(unsupported, nil)
 	result.Statements, result.Batches = nil, nil
+	result.ContractGates, result.Reconciliations, result.Operations = nil, nil, nil
 	return result, nil
-}
-
-type scopedQuestionObject struct {
-	ID           string          `json:"id"`
-	Definition   json.RawMessage `json:"definition"`
-	Dependencies []string        `json:"dependencies,omitempty"`
-}
-
-func scopeQuestions(questions []protocol.Question, current, desired *pgschema.Snapshot) {
-	for index := range questions {
-		questions[index].ScopeFingerprint = questionScopeFingerprint(questions[index], current, desired)
-	}
-}
-
-func questionScopeFingerprint(question protocol.Question, current, desired *pgschema.Snapshot) string {
-	currentExcluded, desiredExcluded := renameTableScopeExclusions(question, current, desired)
-	document := struct {
-		Kind           string                 `json:"kind"`
-		Key            string                 `json:"key"`
-		Choices        []string               `json:"choices"`
-		AllowsFreeform bool                   `json:"allows_freeform"`
-		ScopeObjects   []string               `json:"scope_objects,omitempty"`
-		Current        []scopedQuestionObject `json:"current"`
-		Desired        []scopedQuestionObject `json:"desired"`
-	}{
-		Kind: question.Kind, Key: question.Key, Choices: append([]string(nil), question.Choices...),
-		AllowsFreeform: question.AllowsFreeform, ScopeObjects: append([]string(nil), question.ScopeObjects...),
-		Current: questionScopeObjects(current, question, currentExcluded),
-		Desired: questionScopeObjects(desired, question, desiredExcluded),
-	}
-	if len(document.Current) == 0 && len(document.Desired) == 0 {
-		return ""
-	}
-	data, err := json.Marshal(document)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
-func questionScopeObjects(snapshot *pgschema.Snapshot, question protocol.Question, excluded map[pgschema.ID]bool) []scopedQuestionObject {
-	selectedNames := map[string]bool{question.Key: true}
-	for _, choice := range question.Choices {
-		selectedNames[choice] = true
-	}
-	for _, name := range question.ScopeObjects {
-		selectedNames[name] = true
-	}
-	selected := make(map[pgschema.ID]bool)
-	ids := snapshot.IDs()
-	for _, id := range ids {
-		if selectedNames[id.String()] && !excluded[id] {
-			selected[id] = true
-		}
-	}
-
-	// First collect the complete dependent closure of the participating
-	// objects. Then include its dependency closure without walking back out
-	// through shared parents such as schemas; an unrelated table in the same
-	// schema must not invalidate an otherwise identical decision.
-	queue := make([]pgschema.ID, 0, len(selected))
-	for id := range selected {
-		queue = append(queue, id)
-	}
-	for len(queue) > 0 {
-		dependency := queue[0]
-		queue = queue[1:]
-		for _, candidate := range ids {
-			if selected[candidate] || excluded[candidate] || !containsID(snapshot.Dependencies(candidate), dependency) {
-				continue
-			}
-			selected[candidate] = true
-			queue = append(queue, candidate)
-		}
-	}
-	queue = queue[:0]
-	for id := range selected {
-		queue = append(queue, id)
-	}
-	for len(queue) > 0 {
-		id := queue[0]
-		queue = queue[1:]
-		for _, dependency := range snapshot.Dependencies(id) {
-			if selected[dependency] || excluded[dependency] {
-				continue
-			}
-			selected[dependency] = true
-			queue = append(queue, dependency)
-		}
-	}
-
-	objects := make([]scopedQuestionObject, 0, len(selected))
-	for _, id := range ids {
-		if !selected[id] {
-			continue
-		}
-		object, _ := snapshot.Object(id)
-		// PostgreSQL appends new columns physically. Position can therefore
-		// change for a participating column when an unrelated accepted column
-		// lands ahead of it in declarative DDL; that does not change the product
-		// identity, conversion, cleanup, or enforcement decision being scoped.
-		if column, ok := object.(pgschema.Column); ok {
-			column.Position = 0
-			object = column
-		}
-		definition, err := json.Marshal(object)
-		if err != nil {
-			definition = []byte("null")
-		}
-		dependencies := snapshot.Dependencies(id)
-		dependencyNames := make([]string, 0, len(dependencies))
-		for _, dependency := range dependencies {
-			if selected[dependency] {
-				dependencyNames = append(dependencyNames, dependency.String())
-			}
-		}
-		objects = append(objects, scopedQuestionObject{ID: id.String(), Definition: definition, Dependencies: dependencyNames})
-	}
-	return objects
-}
-
-// A new child on the desired side is an independent structural edit, not
-// evidence that an otherwise credible table identity changed. Excluding only
-// unpaired direct children keeps a rename receipt stable while a feature adds
-// a column; modifications to children present on both sides still invalidate
-// the receipt.
-func renameTableScopeExclusions(question protocol.Question, current, desired *pgschema.Snapshot) (map[pgschema.ID]bool, map[pgschema.ID]bool) {
-	currentExcluded, desiredExcluded := make(map[pgschema.ID]bool), make(map[pgschema.ID]bool)
-	// With one candidate plus "create", new-only columns can be excluded from
-	// the rename receipt. Multiple candidates must retain their full closures
-	// because each candidate can differ independently.
-	if question.Kind != "rename_table" || len(question.Choices) != 2 {
-		return currentExcluded, desiredExcluded
-	}
-	fromObject, fromExists := objectByString(current, question.Key)
-	toObject, toExists := objectByString(desired, question.Choices[0])
-	from, fromOK := fromObject.(pgschema.Table)
-	to, toOK := toObject.(pgschema.Table)
-	if !fromExists || !toExists || !fromOK || !toOK {
-		return currentExcluded, desiredExcluded
-	}
-	fromChildren, toChildren := tableChildren(current, from.ObjectID()), tableChildren(desired, to.ObjectID())
-	for key, child := range fromChildren {
-		if _, exists := toChildren[key]; !exists {
-			currentExcluded[child.ObjectID()] = true
-		}
-	}
-	for key, child := range toChildren {
-		if _, exists := fromChildren[key]; !exists {
-			desiredExcluded[child.ObjectID()] = true
-		}
-	}
-	return currentExcluded, desiredExcluded
-}
-
-func objectByString(snapshot *pgschema.Snapshot, value string) (pgschema.Object, bool) {
-	for _, id := range snapshot.IDs() {
-		if id.String() == value {
-			return snapshot.Object(id)
-		}
-	}
-	return nil, false
-}
-
-func containsID(ids []pgschema.ID, wanted pgschema.ID) bool {
-	for _, id := range ids {
-		if id == wanted {
-			return true
-		}
-	}
-	return false
 }
 
 func assignStatementIDs(statements []protocol.Statement) {
@@ -1275,192 +867,13 @@ func orderUnsortedChanges(changes []change.Change, order []pgschema.ID) []change
 		byID[item.ID] = item
 	}
 	ordered := make([]change.Change, 0, len(changes))
-	seen := make(map[pgschema.ID]bool, len(changes))
 	for _, id := range order {
 		if item, exists := byID[id]; exists {
-			ordered, seen[id] = append(ordered, item), true
-		}
-	}
-	for _, item := range changes {
-		if !seen[item.ID] {
 			ordered = append(ordered, item)
 		}
 	}
 	return ordered
 }
-
-// validateSchemaQualifier implements the bounded equivalent of Atlas's
-// schema-scoped planning guard. Rendering every relation into another schema
-// is only sound when the mutation and all of its typed dependencies are
-// confined to one schema. Schema DDL itself cannot be made safe by a name
-// qualifier and is rejected.
-func validateSchemaQualifier(current, desired *pgschema.Snapshot, changes []change.Change, qualifier *string) error {
-	if qualifier == nil {
-		return nil
-	}
-	for _, item := range changes {
-		if item.ID.Kind == pgschema.KindSchema {
-			return fmt.Errorf("schema-scoped planning does not allow schema changes (%s)", item.ID.String())
-		}
-	}
-	names := schemaNamesForChanges(current, desired, changes)
-	if len(names) > 1 {
-		ordered := make([]string, 0, len(names))
-		for name := range names {
-			ordered = append(ordered, name)
-		}
-		sort.Strings(ordered)
-		return fmt.Errorf("found %d schemas when migration plan is scoped to one: %q", len(ordered), ordered)
-	}
-	return nil
-}
-
-// schemaNamesForChanges returns the schema names of changed graph nodes and
-// their transitive typed dependencies. Following graph edges (rather than
-// parsing SQL definitions) catches cross-schema enums, referenced tables, and
-// sequences before a qualifier could accidentally redirect them.
-func schemaNamesForChanges(current, desired *pgschema.Snapshot, changes []change.Change) map[string]bool {
-	names := make(map[string]bool)
-	seen := make(map[pgschema.ID]bool)
-	var visit func(*pgschema.Snapshot, pgschema.ID)
-	visit = func(snapshot *pgschema.Snapshot, id pgschema.ID) {
-		key := id
-		// A node can occur in both snapshots. Include its dependencies from both;
-		// marking before recursion is only an optimization, not a semantic choice.
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		if id.Schema != "" {
-			names[id.Schema] = true
-		}
-		for _, dependency := range snapshot.Dependencies(id) {
-			visit(snapshot, dependency)
-		}
-	}
-	for _, item := range changes {
-		// Do not use a shared seen map across snapshots here: an identical ID can
-		// have a desired-only dependency (for example, a newly referenced type).
-		visit(current, item.ID)
-		seen = make(map[pgschema.ID]bool)
-		visit(desired, item.ID)
-		seen = make(map[pgschema.ID]bool)
-	}
-	return names
-}
-
-// applySchemaQualifier rewrites only SQL identifier tokens, never arbitrary
-// comment/default string literals. renderers intentionally quote object names,
-// which lets this small lexer replace qualified identifiers without trying to
-// parse PostgreSQL expressions. Bare schema prefixes are handled as well for
-// catalog type names such as app.status.
-func applySchemaQualifier(result *protocol.Result, schemas map[string]bool, qualifier string) {
-	for i := range result.Statements {
-		result.Statements[i].SQL = qualifySQL(result.Statements[i].SQL, schemas, qualifier)
-	}
-	for i := range result.ContractGates {
-		if result.ContractGates[i].BooleanSQL != "" {
-			result.ContractGates[i].BooleanSQL = qualifySQL(result.ContractGates[i].BooleanSQL, schemas, qualifier)
-		}
-	}
-	for i := range result.Reconciliations {
-		if result.Reconciliations[i].Work == nil {
-			continue
-		}
-		work := *result.Reconciliations[i].Work
-		for index := range work.Statements {
-			work.Statements[index] = qualifySQL(work.Statements[index], schemas, qualifier)
-		}
-		for index := range work.VerificationSQL {
-			work.VerificationSQL[index] = qualifySQL(work.VerificationSQL[index], schemas, qualifier)
-		}
-		result.Reconciliations[i].Work = &work
-	}
-}
-
-func qualifySQL(sql string, schemas map[string]bool, qualifier string) string {
-	var out strings.Builder
-	for i := 0; i < len(sql); {
-		if sql[i] == '\'' {
-			start := i
-			i++
-			for i < len(sql) {
-				if sql[i] == '\'' {
-					i++
-					if i < len(sql) && sql[i] == '\'' { // escaped quote
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			out.WriteString(sql[start:i])
-			continue
-		}
-		if sql[i] == '"' {
-			name, end, ok := readQuotedIdentifier(sql, i)
-			if ok && end < len(sql) && sql[end] == '.' {
-				if _, next, nextOK := readQuotedIdentifier(sql, end+1); nextOK && schemas[name] {
-					if qualifier != "" {
-						out.WriteString(quote(qualifier))
-						out.WriteByte('.')
-					}
-					out.WriteString(sql[end+1 : next])
-					i = next
-					continue
-				}
-			}
-		}
-		// Catalog formatted types commonly use an unquoted schema prefix. This
-		// branch is intentionally restricted to identifier boundaries.
-		if isIdentStart(sql[i]) {
-			start := i
-			i++
-			for i < len(sql) && isIdentPart(sql[i]) {
-				i++
-			}
-			name := sql[start:i]
-			if schemas[name] && i < len(sql) && sql[i] == '.' && i+1 < len(sql) && (isIdentStart(sql[i+1]) || sql[i+1] == '"') {
-				if qualifier != "" {
-					out.WriteString(quote(qualifier))
-					out.WriteByte('.')
-				}
-				// Do not consume the object identifier; it may be quoted.
-				i++
-				continue
-			}
-			out.WriteString(sql[start:i])
-			continue
-		}
-		out.WriteByte(sql[i])
-		i++
-	}
-	return out.String()
-}
-
-func readQuotedIdentifier(sql string, start int) (string, int, bool) {
-	if start >= len(sql) || sql[start] != '"' {
-		return "", start, false
-	}
-	var name strings.Builder
-	for i := start + 1; i < len(sql); i++ {
-		if sql[i] != '"' {
-			name.WriteByte(sql[i])
-			continue
-		}
-		if i+1 < len(sql) && sql[i+1] == '"' {
-			name.WriteByte('"')
-			i++
-			continue
-		}
-		return name.String(), i + 1, true
-	}
-	return "", start, false
-}
-
-func isIdentStart(b byte) bool { return b == '_' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' }
-func isIdentPart(b byte) bool  { return isIdentStart(b) || b >= '0' && b <= '9' || b == '$' }
 
 func isIndexNamespaceCollisionCreate(item change.Change, changes []change.Change) bool {
 	if item.Kind != change.Create || item.ID.Kind != pgschema.KindIndex {
@@ -1517,17 +930,6 @@ func filterEquivalentDefaults(changes []change.Change, equivalent func(current, 
 	return filtered, nil
 }
 
-// constraintRenameOutcome records what happened to one rename candidate so
-// that a foreign key whose referenced key is renamed in the same plan can be
-// gated on the answer for that key.
-type constraintRenameOutcome int
-
-const (
-	constraintRenameUnresolved constraintRenameOutcome = iota + 1
-	constraintRenameConfirmed
-	constraintRenameDeclined
-)
-
 // resolveConstraintRenames asks a fingerprint-bound question for every
 // ordinary-table constraint that differs from a desired constraint only by
 // name. It runs in two passes. The first pass handles every constraint whose
@@ -1537,52 +939,30 @@ const (
 // still metadata-only, but it is only a candidate while the referenced key is
 // itself a rename candidate that the user has not declined. A foreign key is
 // therefore never renamed unless its referenced key is renamed with it.
-func resolveConstraintRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameConstraint, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindConstraint {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		} else if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveConstraintRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameConstraint, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindConstraint)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameConstraint
-	var questions []protocol.Question
 	candidateOf := make(map[pgschema.ID]pgschema.ID)
-	outcomes := make(map[pgschema.ID]constraintRenameOutcome)
 
 	ask := func(drop, candidate change.Change) error {
 		before, after := drop.Before.(pgschema.Constraint), candidate.After.(pgschema.Constraint)
-		candidateOf[drop.ID] = candidate.ID
-		question := protocol.Question{
-			ID: "rename_constraint:" + drop.ID.String(), Kind: "rename_constraint", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, []change.Change{candidate}, consumed)
 		if err != nil {
 			return err
 		}
-		if !found {
-			outcomes[drop.ID] = constraintRenameUnresolved
-			questions = append(questions, question)
+		if outcome == renameDeclined {
 			return nil
 		}
-		if answer != candidate.ID.String() {
-			outcomes[drop.ID] = constraintRenameDeclined
+		candidateOf[drop.ID] = candidate.ID
+		if outcome == renameUnresolved {
 			return nil
 		}
 		fromIndexes, toIndexes, ok := constraintRenameIndexes(current, desired, before, after)
 		if !ok {
-			outcomes[drop.ID] = constraintRenameDeclined
+			delete(candidateOf, drop.ID)
 			return nil
 		}
-		outcomes[drop.ID] = constraintRenameConfirmed
 		consumed[drop.ID], consumed[candidate.ID] = true, true
 		for i := range fromIndexes {
 			consumed[fromIndexes[i].ObjectID()] = true
@@ -1615,7 +995,7 @@ func resolveConstraintRenames(changes []change.Change, current, desired *pgschem
 			continue
 		}
 		if err := ask(drop, candidates[0]); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -1630,7 +1010,7 @@ func resolveConstraintRenames(changes []change.Change, current, desired *pgschem
 				if consumed[create.ID] || after.Parent != nil || constraintTableIsPartitioned(desired, after.Table) {
 					continue
 				}
-				if !equivalentForeignKeyForRename(before, after, currentKeys, desiredKeys, candidateOf, outcomes) {
+				if !equivalentForeignKeyForRename(before, after, currentKeys, desiredKeys, candidateOf) {
 					continue
 				}
 				candidatesByDrop[drop.ID] = append(candidatesByDrop[drop.ID], create)
@@ -1643,20 +1023,11 @@ func resolveConstraintRenames(changes []change.Change, current, desired *pgschem
 				continue
 			}
 			if err := ask(drop, candidates[0]); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func equivalentConstraintForRename(before, after pgschema.Constraint) bool {
@@ -1709,7 +1080,7 @@ func renameKeyConstraints(snapshot *pgschema.Snapshot) map[renameKeyRef]pgschema
 // candidate in the same plan and has not been declined. Every other catalog
 // field, including the referenced table, columns, actions and equality
 // operators, must still be identical.
-func equivalentForeignKeyForRename(before, after pgschema.Constraint, currentKeys, desiredKeys map[renameKeyRef]pgschema.Constraint, candidateOf map[pgschema.ID]pgschema.ID, outcomes map[pgschema.ID]constraintRenameOutcome) bool {
+func equivalentForeignKeyForRename(before, after pgschema.Constraint, currentKeys, desiredKeys map[renameKeyRef]pgschema.Constraint, candidateOf map[pgschema.ID]pgschema.ID) bool {
 	if before.Type != pgschema.ConstraintForeign || after.Type != pgschema.ConstraintForeign ||
 		before.Reference == nil || after.Reference == nil ||
 		before.UsingIndex == "" || after.UsingIndex == "" || before.UsingIndex == after.UsingIndex {
@@ -1724,9 +1095,6 @@ func equivalentForeignKeyForRename(before, after pgschema.Constraint, currentKey
 		return false
 	}
 	if candidateOf[beforeKey.ObjectID()] != afterKey.ObjectID() {
-		return false
-	}
-	if outcome := outcomes[beforeKey.ObjectID()]; outcome != constraintRenameConfirmed && outcome != constraintRenameUnresolved {
 		return false
 	}
 	before.UsingIndex, after.UsingIndex = "", ""
@@ -1793,22 +1161,10 @@ func detachedConstraintIndexes(changes []change.Change) []pgschema.Index {
 	return indexes
 }
 
-func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameEnum, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindEnum {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameEnum, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindEnum)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameEnum
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Enum)
 		var candidates []change.Change
@@ -1823,21 +1179,11 @@ func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snap
 		}
 		candidate := candidates[0]
 		to := candidate.After.(pgschema.Enum)
-		question := protocol.Question{
-			ID: "rename_enum:" + drop.ID.String(), Kind: "rename_enum", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			for _, item := range changes {
 				if item.Kind != change.Modify || item.ID.Kind != pgschema.KindColumn {
@@ -1851,16 +1197,7 @@ func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snap
 			renames = append(renames, renameEnum{from: from, to: to})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func enumDependentsEquivalent(current, desired *pgschema.Snapshot, from, to pgschema.Enum) bool {
@@ -1948,16 +1285,7 @@ func resolveExtensionMoves(changes []change.Change) ([]change.Change, []moveExte
 		consumed[item.ID], consumed[candidate.ID] = true, true
 		moves = append(moves, moveExtension{from: from, to: to})
 	}
-	if len(consumed) == 0 {
-		return changes, moves
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, moves
+	return unconsumedChanges(changes, consumed), moves
 }
 
 func renderExtensionMove(move moveExtension) []protocol.Statement {
@@ -1966,50 +1294,10 @@ func renderExtensionMove(move moveExtension) []protocol.Statement {
 	return append(statements, commentModificationPhase("EXTENSION", quote(move.to.Name), move.from.Comment, move.to.Comment, "contract")...)
 }
 
-func dependsOnMovedExtension(snapshot *pgschema.Snapshot, id pgschema.ID, moves []moveExtension) bool {
-	if snapshot == nil || len(moves) == 0 {
-		return false
-	}
-	targets := make(map[pgschema.ID]bool, len(moves))
-	for _, move := range moves {
-		targets[move.to.ObjectID()] = true
-	}
-	seen := make(map[pgschema.ID]bool)
-	var visit func(pgschema.ID) bool
-	visit = func(current pgschema.ID) bool {
-		if targets[current] {
-			return true
-		}
-		if seen[current] {
-			return false
-		}
-		seen[current] = true
-		for _, dependency := range snapshot.Dependencies(current) {
-			if visit(dependency) {
-				return true
-			}
-		}
-		return false
-	}
-	return visit(id)
-}
-
-func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string, direct, preserveSurplus bool, identityHints []protocol.Hint) ([]change.Change, []renameColumn, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindColumn {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver, direct bool, identityHints []protocol.Hint) ([]change.Change, []renameColumn, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindColumn)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameColumn
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Column)
 		var candidates []change.Change
@@ -2019,47 +1307,11 @@ func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Sn
 				candidates = append(candidates, create)
 			}
 		}
-		if len(candidates) == 0 {
-			continue
-		}
-		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID.String() < candidates[j].ID.String() })
-		choices := make([]string, 0, len(candidates)+1)
-		for _, candidate := range candidates {
-			choices = append(choices, candidate.ID.String())
-		}
-		fallback := "create"
-		if preserveSurplus {
-			fallback = "preserve"
-		}
-		choices = append(choices, fallback)
-		question := protocol.Question{
-			ID: "rename_column:" + drop.ID.String(), Kind: "rename_column", Key: drop.ID.String(),
-			Message:            "Which desired column, if any, is the new identity of " + drop.ID.String() + "?",
-			Choices:            choices,
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		candidate, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer != "create" && answer != "preserve" {
-			var candidate change.Change
-			for _, possible := range candidates {
-				if possible.ID.String() == answer {
-					candidate = possible
-					break
-				}
-			}
-			if candidate.ID.Kind == "" {
-				return nil, nil, nil, fmt.Errorf("resolved column rename candidate %q is unavailable", answer)
-			}
-			if consumed[candidate.ID] {
-				return nil, nil, nil, fmt.Errorf("desired column %s was selected as more than one rename target", candidate.ID)
-			}
+		if outcome == renameConfirmed {
 			to := candidate.After.(pgschema.Column)
 			crossType := from.Type != to.Type
 			if crossType {
@@ -2108,16 +1360,7 @@ func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Sn
 		}
 	}
 	consumeAutomaticColumnRenameDependents(current, desired, renames, consumed)
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 // consumeAutomaticColumnRenameDependents keeps out of the plan every
@@ -2188,44 +1431,19 @@ func assertedColumnIdentity(hints []protocol.Hint, from, to pgschema.Column) boo
 // allowing a view or index diff to render beside the unresolved transition can
 // produce SQL which is invalid before either endpoint exists.
 func consumeColumnTransitionChanges(changes []change.Change, current, desired *pgschema.Snapshot, from, to pgschema.Column, consumed map[pgschema.ID]bool) []pgschema.ID {
-	currentClosure := dependentClosure(current, from.ObjectID())
-	desiredClosure := dependentClosure(desired, to.ObjectID())
+	currentClosure := map[pgschema.ID]bool{from.ObjectID(): true}
+	desiredClosure := map[pgschema.ID]bool{to.ObjectID(): true}
+	includeClosure(currentClosure, nil, current.Dependents)
+	includeClosure(desiredClosure, nil, desired.Dependents)
+	maps.Copy(currentClosure, desiredClosure)
 	for _, item := range changes {
-		if currentClosure[item.ID] || desiredClosure[item.ID] {
+		if currentClosure[item.ID] {
 			consumed[item.ID] = true
 		}
 	}
-	ids := make([]pgschema.ID, 0, len(currentClosure)+len(desiredClosure))
-	seen := make(map[pgschema.ID]bool)
-	for id := range currentClosure {
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	for id := range desiredClosure {
-		if !seen[id] {
-			ids = append(ids, id)
-		}
-	}
+	ids := slices.Collect(maps.Keys(currentClosure))
 	sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
 	return ids
-}
-
-func dependentClosure(snapshot *pgschema.Snapshot, root pgschema.ID) map[pgschema.ID]bool {
-	closure := map[pgschema.ID]bool{root: true}
-	queue := []pgschema.ID{root}
-	ids := snapshot.IDs()
-	for len(queue) > 0 {
-		dependency := queue[0]
-		queue = queue[1:]
-		for _, candidate := range ids {
-			if closure[candidate] || !containsID(snapshot.Dependencies(candidate), dependency) {
-				continue
-			}
-			closure[candidate] = true
-			queue = append(queue, candidate)
-		}
-	}
-	return closure
 }
 
 func desiredViewDefinitions(snapshot *pgschema.Snapshot, closure []pgschema.ID) []string {
@@ -2605,87 +1823,64 @@ func renameIdentifierTokens(value string, renames map[string]string) string {
 		return value
 	}
 	var result strings.Builder
+	result.Grow(len(value))
 	for i := 0; i < len(value); {
-		if value[i] == '\'' {
-			start := i
-			i++
-			for i < len(value) {
-				if value[i] == '\'' {
-					i++
-					if i < len(value) && value[i] == '\'' {
-						i++
-						continue
-					}
-					break
+		if strings.HasPrefix(value[i:], "::") {
+			// A cast can name either a bare or a schema-qualified type.
+			_, end, ok := catalogIdentifier(value, skipSQLSpace(value, i+2))
+			if ok {
+				if _, qualifiedEnd, qualified := identifierAfterDot(value, end); qualified {
+					end = qualifiedEnd
 				}
-				i++
+				result.WriteString(value[i:end])
+				i = end
+				continue
 			}
-			result.WriteString(value[start:i])
-			continue
 		}
-		if value[i] == '"' {
-			start := i
-			i++
-			var identifier strings.Builder
-			for i < len(value) {
-				if value[i] == '"' {
-					i++
-					if i < len(value) && value[i] == '"' {
-						identifier.WriteByte('"')
-						i++
-						continue
-					}
-					break
-				}
-				identifier.WriteByte(value[i])
-				i++
+		name, next, identifier := nextSQLToken(value, i)
+		after := skipSQLSpace(value, next)
+		if to, renamed := renames[name]; identifier && renamed && (after == len(value) || value[after] != '(' && value[after] != '.') {
+			if value[i] == '"' {
+				to = quote(to)
 			}
-			if to, renamed := renames[identifier.String()]; renamed && !notColumnReferencePosition(value, start, i) {
-				result.WriteString(quote(to))
-			} else {
-				result.WriteString(value[start:i])
-			}
-			continue
+			result.WriteString(to)
+		} else {
+			result.WriteString(value[i:next])
 		}
-		if isIdentifierStart(value[i]) {
-			start := i
-			i++
-			for i < len(value) && isIdentifierPart(value[i]) {
-				i++
-			}
-			if to, renamed := renames[value[start:i]]; renamed && !notColumnReferencePosition(value, start, i) {
-				result.WriteString(to)
-			} else {
-				result.WriteString(value[start:i])
-			}
-			continue
-		}
-		result.WriteByte(value[i])
-		i++
+		i = next
 	}
 	return result.String()
 }
 
-// notColumnReferencePosition reports whether the token value[start:end] is a
-// function name (the next non-space byte is "(") or a type name (the previous
-// non-space bytes are "::"). Neither can be a column reference.
-func notColumnReferencePosition(value string, start, end int) bool {
-	next := end
-	for next < len(value) && (value[next] == ' ' || value[next] == '\t' || value[next] == '\n') {
-		next++
+func skipSQLSpace(sql string, at int) int {
+	for at < len(sql) {
+		switch sql[at] {
+		case ' ', '\t', '\r', '\n', '\f':
+			at++
+		case '-', '/':
+			next := skipSQLProtectedText(sql, at)
+			if next == at {
+				return at
+			}
+			at = next
+		default:
+			return at
+		}
 	}
-	if next < len(value) && value[next] == '(' {
-		return true
+	return at
+}
+
+func identifierAfterDot(sql string, at int) (dot, end int, ok bool) {
+	dot = skipSQLSpace(sql, at)
+	if dot >= len(sql) || sql[dot] != '.' {
+		return 0, 0, false
 	}
-	previous := start
-	for previous > 0 && (value[previous-1] == ' ' || value[previous-1] == '\t' || value[previous-1] == '\n') {
-		previous--
-	}
-	return previous >= 2 && value[previous-1] == ':' && value[previous-2] == ':'
+	_, end, ok = catalogIdentifier(sql, skipSQLSpace(sql, dot+1))
+	return dot, end, ok
 }
 
 func isIdentifierStart(value byte) bool {
-	return value == '_' || value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z'
+	return value >= 0x80 || value == '_' || value >= 'A' && value <= 'Z' || value >= 'a' && value <= 'z'
 }
 func isIdentifierPart(value byte) bool {
 	return isIdentifierStart(value) || value >= '0' && value <= '9' || value == '$'
@@ -2696,30 +1891,29 @@ func renderColumnRename(rename renameColumn, strategy string, work protocol.Manu
 	oldColumn, newColumn := quote(rename.from.Name), quote(rename.to.Name)
 	functionName, triggerName := columnBridgeNames(rename.from, rename.to)
 	function := qualified(rename.from.Table.Schema, functionName)
-	conflict := literal("onwardpg column bridge conflict on " + rename.from.Table.Schema + "." + rename.from.Table.Name + ": " + rename.from.Name + " and " + rename.to.Name + " differ")
+	conflict := raiseMessage("onwardpg column bridge conflict on " + rename.from.Table.Schema + "." + rename.from.Table.Name + ": " + rename.from.Name + " and " + rename.to.Name + " differ")
 	shadow := rename.to
 	shadow.NotNull = false
 	shadow.Default, shadow.Identity, shadow.Serial, shadow.Generated, shadow.Comment = nil, nil, nil, nil, nil
-	functionSQL := "CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS $onwardpg$\n" +
-		"BEGIN\n" +
-		"  IF TG_OP = 'INSERT' THEN\n" +
-		"    IF NEW." + oldColumn + " IS NULL THEN\n" +
-		"      NEW." + oldColumn + " := NEW." + newColumn + ";\n" +
-		"    ELSIF NEW." + newColumn + " IS NULL THEN\n" +
-		"      NEW." + newColumn + " := NEW." + oldColumn + ";\n" +
-		"    ELSIF NEW." + oldColumn + " IS DISTINCT FROM NEW." + newColumn + " THEN\n" +
-		"      RAISE EXCEPTION " + conflict + " USING ERRCODE = '23514';\n" +
-		"    END IF;\n" +
-		"  ELSIF NEW." + oldColumn + " IS DISTINCT FROM OLD." + oldColumn + " AND NEW." + newColumn + " IS NOT DISTINCT FROM OLD." + newColumn + " THEN\n" +
-		"    NEW." + newColumn + " := NEW." + oldColumn + ";\n" +
-		"  ELSIF NEW." + newColumn + " IS DISTINCT FROM OLD." + newColumn + " AND NEW." + oldColumn + " IS NOT DISTINCT FROM OLD." + oldColumn + " THEN\n" +
-		"    NEW." + oldColumn + " := NEW." + newColumn + ";\n" +
-		"  ELSIF NEW." + oldColumn + " IS DISTINCT FROM OLD." + oldColumn + " AND NEW." + newColumn + " IS DISTINCT FROM OLD." + newColumn + " AND NEW." + oldColumn + " IS DISTINCT FROM NEW." + newColumn + " THEN\n" +
-		"    RAISE EXCEPTION " + conflict + " USING ERRCODE = '23514';\n" +
-		"  END IF;\n" +
-		"  RETURN NEW;\n" +
-		"END\n" +
-		"$onwardpg$;"
+	functionSQL := "CREATE FUNCTION " + function + "() RETURNS trigger LANGUAGE plpgsql AS " + plpgsqlBody("\n"+
+		"BEGIN\n"+
+		"  IF TG_OP = 'INSERT' THEN\n"+
+		"    IF NEW."+oldColumn+" IS NULL THEN\n"+
+		"      NEW."+oldColumn+" := NEW."+newColumn+";\n"+
+		"    ELSIF NEW."+newColumn+" IS NULL THEN\n"+
+		"      NEW."+newColumn+" := NEW."+oldColumn+";\n"+
+		"    ELSIF NEW."+oldColumn+" IS DISTINCT FROM NEW."+newColumn+" THEN\n"+
+		"      RAISE EXCEPTION "+conflict+" USING ERRCODE = '23514';\n"+
+		"    END IF;\n"+
+		"  ELSIF NEW."+oldColumn+" IS DISTINCT FROM OLD."+oldColumn+" AND NEW."+newColumn+" IS NOT DISTINCT FROM OLD."+newColumn+" THEN\n"+
+		"    NEW."+newColumn+" := NEW."+oldColumn+";\n"+
+		"  ELSIF NEW."+newColumn+" IS DISTINCT FROM OLD."+newColumn+" AND NEW."+oldColumn+" IS NOT DISTINCT FROM OLD."+oldColumn+" THEN\n"+
+		"    NEW."+oldColumn+" := NEW."+newColumn+";\n"+
+		"  ELSIF NEW."+oldColumn+" IS DISTINCT FROM OLD."+oldColumn+" AND NEW."+newColumn+" IS DISTINCT FROM OLD."+newColumn+" AND NEW."+oldColumn+" IS DISTINCT FROM NEW."+newColumn+" THEN\n"+
+		"    RAISE EXCEPTION "+conflict+" USING ERRCODE = '23514';\n"+
+		"  END IF;\n"+
+		"  RETURN NEW;\n"+
+		"END\n")
 	statements := []protocol.Statement{
 		statement("ALTER TABLE "+table+" ADD COLUMN "+renderColumn(shadow)+";", "expand", "review", true, "table_lock", "column_overlap_bridge"),
 		statement(functionSQL, "expand", "review", true, "column_overlap_bridge", "trigger_function"),
@@ -2732,8 +1926,8 @@ func renderColumnRename(rename renameColumn, strategy string, work protocol.Manu
 			"column_overlap_bridge", "data_movement", "table_scan", "unbounded_update", "long_transaction", "wal_volume", "replica_lag",
 		))
 	} else if work.ExecutionMode != protocol.ManualOperatorBatched && work.ExecutionMode != protocol.ManualExternalAttestation {
-		statements = append(statements, manualWorkStatementPhase(work, protocol.PhaseExpand,
-			"column_overlap_bridge", "rename_backfill", "data_movement", "operator_authored"))
+		statements = append(statements, manualWorkStatements(work, protocol.PhaseExpand,
+			"column_overlap_bridge", "rename_backfill", "data_movement", "operator_authored")...)
 	}
 	if strategy == "single_transaction" {
 		statements = append(statements, statement(
@@ -2742,8 +1936,8 @@ func renderColumnRename(rename renameColumn, strategy string, work protocol.Manu
 			"final_overlap_catchup", "data_movement", "table_scan", "unbounded_update", "long_transaction", "wal_volume", "replica_lag",
 		))
 	}
-	assertionSQL := "DO $onwardpg$ BEGIN IF EXISTS (SELECT 1 FROM " + table + " WHERE " + newColumn + " IS DISTINCT FROM " + oldColumn + ") THEN RAISE EXCEPTION " +
-		literal("onwardpg column rename equality assertion failed for "+rename.from.ObjectID().String()) + "; END IF; END $onwardpg$;"
+	assertionSQL := "DO " + plpgsqlBody(" BEGIN IF EXISTS (SELECT 1 FROM "+table+" WHERE "+newColumn+" IS DISTINCT FROM "+oldColumn+") THEN RAISE EXCEPTION "+
+		raiseMessage("onwardpg column rename equality assertion failed for "+rename.from.ObjectID().String())+"; END IF; END ")
 	statements = append(statements,
 		statement(assertionSQL, "contract", "review", true, "rename_equality_assertion", "table_scan"),
 		statement("DROP TRIGGER "+quote(triggerName)+" ON "+table+";", "contract", "review", true, "compatibility_removal", "table_lock"),
@@ -2813,7 +2007,7 @@ func attachColumnRenameReadiness(result *protocol.Result, rename renameColumn, s
 	result.Reconciliations = append(result.Reconciliations, reconciliation)
 	for index := range result.Statements {
 		statement := &result.Statements[index]
-		if statement.TransitionID != transitionID || statement.Phase != protocol.PhaseContract || stringIn(statement.Hazards, "final_overlap_catchup") {
+		if statement.TransitionID != transitionID || statement.Phase != protocol.PhaseContract || slices.Contains(statement.Hazards, "final_overlap_catchup") {
 			continue
 		}
 		statement.RequiresGates = unionStrings(statement.RequiresGates, []string{gate.ID})
@@ -2904,13 +2098,13 @@ func appendNotNullConstraintRename(statements []protocol.Statement, table string
 // The statement therefore finds the real name at apply time through
 // pg_constraint (conrelid, conkey) and never names the replay's constraint.
 func renderNotNullConstraintRenameSQL(table, column, target string) string {
-	return "DO $onwardpg$ DECLARE current_name name; BEGIN " +
-		"SELECT con.conname INTO current_name FROM pg_constraint con " +
-		"JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] " +
-		"WHERE con.conrelid = " + literal(table) + "::regclass AND con.contype = 'n' AND array_length(con.conkey, 1) = 1 AND a.attname = " + literal(column) + "; " +
-		"IF current_name IS NULL THEN RAISE EXCEPTION " + literal(strings.ReplaceAll("onwardpg found no NOT NULL constraint on "+table+"."+quote(column), "%", "%%")) + "; END IF; " +
-		"IF current_name <> " + literal(target) + " THEN EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', " + literal(table) + "::regclass, current_name, " + literal(target) + "); END IF; " +
-		"END $onwardpg$;"
+	return "DO " + plpgsqlBody(" DECLARE current_name name; BEGIN "+
+		"SELECT con.conname INTO current_name FROM pg_constraint con "+
+		"JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = con.conkey[1] "+
+		"WHERE con.conrelid = "+literal(table)+"::regclass AND con.contype = 'n' AND array_length(con.conkey, 1) = 1 AND a.attname = "+literal(column)+"; "+
+		"IF current_name IS NULL THEN RAISE EXCEPTION "+raiseMessage("onwardpg found no NOT NULL constraint on "+table+"."+quote(column))+"; END IF; "+
+		"IF current_name <> "+literal(target)+" THEN EXECUTE format('ALTER TABLE %s RENAME CONSTRAINT %I TO %I', "+literal(table)+"::regclass, current_name, "+literal(target)+"); END IF; "+
+		"END ")
 }
 
 func assertedTableIdentity(hints []protocol.Hint, from, to pgschema.Table) bool {
@@ -3168,23 +2362,11 @@ func desiredViewDefinitionGuidance(definitions []string) string {
 	return "\n" + strings.Join(lines, "\n")
 }
 
-func resolveTableRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string, preserveSurplus bool, identityHints []protocol.Hint) ([]change.Change, []renameTable, []protocol.Question, []string, []protocol.DecisionAnalysis, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindTable {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveTableRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver, identityHints []protocol.Hint) ([]change.Change, []renameTable, []string, []protocol.DecisionAnalysis, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindTable)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameTable
 	var compoundColumnChanges []change.Change
-	var questions []protocol.Question
 	var analysis []protocol.DecisionAnalysis
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Table)
@@ -3199,47 +2381,11 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 				analysis = append(analysis, protocol.DecisionAnalysis{Kind: "rename_table", From: drop.ID.String(), To: create.ID.String(), Outcome: "rejected", Reason: reason})
 			}
 		}
-		if len(candidates) == 0 {
-			continue
-		}
-		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID.String() < candidates[j].ID.String() })
-		choices := make([]string, 0, len(candidates)+1)
-		for _, candidate := range candidates {
-			choices = append(choices, candidate.ID.String())
-		}
-		noRenameChoice := "create"
-		if preserveSurplus {
-			noRenameChoice = "preserve"
-		}
-		choices = append(choices, noRenameChoice)
-		question := protocol.Question{
-			ID: "rename_table:" + drop.ID.String(), Kind: "rename_table", Key: drop.ID.String(),
-			Message:            "Which desired table, if any, is the new identity of " + drop.ID.String() + "?",
-			Choices:            choices,
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		candidate, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, nil, analysis, err
+			return nil, nil, nil, analysis, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer != noRenameChoice {
-			var candidate change.Change
-			for _, possible := range candidates {
-				if possible.ID.String() == answer {
-					candidate = possible
-					break
-				}
-			}
-			if candidate.ID.Kind == "" {
-				return nil, nil, nil, nil, analysis, fmt.Errorf("resolved table rename candidate %q is unavailable", answer)
-			}
-			if consumed[candidate.ID] {
-				return nil, nil, nil, nil, analysis, fmt.Errorf("desired table %s was selected as more than one rename target", candidate.ID)
-			}
+		if outcome == renameConfirmed {
 			to := candidate.After.(pgschema.Table)
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			if !equivalentTableForRename(current, desired, from, to) {
@@ -3310,7 +2456,7 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 					continue
 				}
 				if _, exists := desired.Object(view.ObjectID()); exists {
-					return nil, nil, nil, []string{"table_rename_dependent_view:" + view.ObjectID().String()}, analysis, nil
+					return nil, nil, []string{"table_rename_dependent_view:" + view.ObjectID().String()}, analysis, nil
 				}
 			}
 			// PostgreSQL updates foreign keys in other tables when their
@@ -3331,7 +2477,7 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 			}
 			columns, privileges, compatibilityUnsupported := tableRenameCompatibility(current, desired, from, to)
 			if len(compatibilityUnsupported) > 0 {
-				return nil, nil, nil, compatibilityUnsupported, analysis, nil
+				return nil, nil, compatibilityUnsupported, analysis, nil
 			}
 			renames = append(renames, renameTable{
 				from: from, to: to, compatibilityColumns: columns, compatibilityPrivileges: privileges, derivedChildRenames: derivedChildRenames,
@@ -3340,22 +2486,11 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 		}
 	}
 	if len(consumed) == 0 {
-		return changes, renames, questions, nil, analysis, nil
+		return changes, renames, nil, analysis, nil
 	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	filtered = append(filtered, compoundColumnChanges...)
-	sort.Slice(filtered, func(i, j int) bool {
-		if filtered[i].ID.String() == filtered[j].ID.String() {
-			return filtered[i].Kind < filtered[j].Kind
-		}
-		return filtered[i].ID.String() < filtered[j].ID.String()
-	})
-	return filtered, renames, questions, nil, analysis, nil
+	filtered := append(unconsumedChanges(changes, consumed), compoundColumnChanges...)
+	change.Sort(filtered)
+	return filtered, renames, nil, analysis, nil
 }
 
 // retainedTableRenameViews captures PostgreSQL's native pg_rewrite update for
@@ -3402,22 +2537,10 @@ func viewDependsOnTable(snapshot *pgschema.Snapshot, view pgschema.ID, table pgs
 	return false
 }
 
-func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameView, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindView && item.ID.Kind != pgschema.KindMatView {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameView, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindView, pgschema.KindMatView)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameView
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.View)
 		var candidates []change.Change
@@ -3439,21 +2562,11 @@ func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snap
 		if !safe {
 			continue
 		}
-		question := protocol.Question{
-			ID: "rename_view:" + drop.ID.String(), Kind: "rename_view", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			for _, rewrite := range indexChanges {
 				consumed[rewrite.before.ObjectID()], consumed[rewrite.after.ObjectID()] = true, true
@@ -3467,16 +2580,7 @@ func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snap
 			renames = append(renames, renameView{from: from, to: candidate.After.(pgschema.View), dependents: dependentRewrites, indexComments: indexChanges})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func materializedViewRenameIndexes(changes []change.Change, from, to pgschema.ID) ([]indexCommentRewrite, bool) {
@@ -3697,33 +2801,34 @@ func relationReferenceBoundary(value string, at int) bool {
 	}
 }
 
+// nextSQLToken advances over one identifier, literal, comment or other byte.
+// Rewrites can match identifiers without seeing text inside a protected token.
+func nextSQLToken(value string, start int) (string, int, bool) {
+	if name, end, ok := catalogIdentifier(value, start); ok {
+		return name, end, true
+	}
+	return "", max(start+1, skipSQLProtectedText(value, start)), false
+}
+
 func skipSQLProtectedText(value string, start int) int {
 	if start >= len(value) {
 		return start
 	}
-	switch value[start] {
-	case '\'':
+	switch delimiter := value[start]; delimiter {
+	case '\'', '"':
+		escapes := delimiter == '\'' && start > 0 && (value[start-1] == 'E' || value[start-1] == 'e') &&
+			(start == 1 || !isIdentifierPart(value[start-2]))
 		for at := start + 1; at < len(value); at++ {
-			if value[at] != '\'' {
-				continue
-			}
-			if at+1 < len(value) && value[at+1] == '\'' {
+			if escapes && value[at] == '\\' {
 				at++
 				continue
 			}
-			return at + 1
-		}
-		return len(value)
-	case '"':
-		for at := start + 1; at < len(value); at++ {
-			if value[at] != '"' {
-				continue
-			}
-			if at+1 < len(value) && value[at+1] == '"' {
+			if value[at] == delimiter {
+				if at+1 == len(value) || value[at+1] != delimiter {
+					return at + 1
+				}
 				at++
-				continue
 			}
-			return at + 1
 		}
 		return len(value)
 	case '-':
@@ -3734,15 +2839,29 @@ func skipSQLProtectedText(value string, start int) int {
 			return len(value)
 		}
 	case '/':
-		if start+1 < len(value) && value[start+1] == '*' {
-			if end := strings.Index(value[start+2:], "*/"); end >= 0 {
-				return start + 2 + end + 2
+		if strings.HasPrefix(value[start:], "/*") {
+			depth := 1
+			for at := start + 2; at+1 < len(value); at++ {
+				switch value[at : at+2] {
+				case "/*":
+					depth++
+					at++
+				case "*/":
+					depth--
+					if depth == 0 {
+						return at + 2
+					}
+					at++
+				}
 			}
 			return len(value)
 		}
 	case '$':
 		at := start + 1
-		for at < len(value) && (isIdentifierPart(value[at])) {
+		if at < len(value) && value[at] != '$' && !isIdentifierStart(value[at]) {
+			return start
+		}
+		for at < len(value) && value[at] != '$' && isIdentifierPart(value[at]) {
 			at++
 		}
 		if at < len(value) && value[at] == '$' {
@@ -3815,22 +2934,10 @@ func renderIndexCommentRewrite(rewrite indexCommentRewrite) []protocol.Statement
 	return []protocol.Statement{statement("COMMENT ON INDEX "+qualified(rewrite.after.Table.Schema, rewrite.after.Name)+" IS "+value+";", "contract", "safe", true)}
 }
 
-func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameRoutine, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindRoutine {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameRoutine, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindRoutine)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameRoutine
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Routine)
 		var candidates []change.Change
@@ -3848,21 +2955,11 @@ func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.S
 		if !safe {
 			continue
 		}
-		question := protocol.Question{
-			ID: "rename_routine:" + drop.ID.String(), Kind: "rename_routine", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "? Routine names are application contracts; confirm explicitly.",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			for _, rewrite := range triggerRewrites {
 				consumed[rewrite.before.ObjectID()] = true
@@ -3873,16 +2970,7 @@ func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.S
 			renames = append(renames, renameRoutine{from: from, to: candidate.After.(pgschema.Routine), triggers: triggerRewrites})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 // retainedMaterializedRoutineDependents identifies materialized views whose
@@ -3929,30 +3017,20 @@ func normalizeRoutineCallReferences(definition string, from, to pgschema.Routine
 	var result strings.Builder
 	result.Grow(len(definition))
 	changed := false
+tokens:
 	for at := 0; at < len(definition); {
-		if definition[at] == '\'' || definition[at] == '$' || (definition[at] == '-' && at+1 < len(definition) && definition[at+1] == '-') || (definition[at] == '/' && at+1 < len(definition) && definition[at+1] == '*') {
-			if end := skipSQLProtectedText(definition, at); end > at {
-				result.WriteString(definition[at:end])
-				at = end
-				continue
-			}
-		}
-		matched := false
 		for index, oldReference := range oldReferences {
 			end := at + len(oldReference)
 			if !strings.HasPrefix(definition[at:], oldReference) || (at > 0 && (isIdentifierPart(definition[at-1]) || definition[at-1] == '.')) || end >= len(definition) || definition[end] != '(' {
 				continue
 			}
 			result.WriteString(newReferences[index])
-			at = end
-			changed, matched = true, true
-			break
+			at, changed = end, true
+			continue tokens
 		}
-		if matched {
-			continue
-		}
-		result.WriteByte(definition[at])
-		at++
+		_, next, _ := nextSQLToken(definition, at)
+		result.WriteString(definition[at:next])
+		at = next
 	}
 	return result.String(), changed
 }
@@ -4035,22 +3113,10 @@ func renderDependentTriggerRewrite(rewrite triggerRewrite) []protocol.Statement 
 	return statements
 }
 
-func resolveTriggerRenames(changes []change.Change, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameTrigger, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindTrigger {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveTriggerRenames(changes []change.Change, r *renameResolver) ([]change.Change, []renameTrigger, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindTrigger)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameTrigger
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Trigger)
 		var candidates []change.Change
@@ -4064,35 +3130,16 @@ func resolveTriggerRenames(changes []change.Change, resolver *protocol.Resolver,
 			continue
 		}
 		candidate := candidates[0]
-		question := protocol.Question{
-			ID: "rename_trigger:" + drop.ID.String(), Kind: "rename_trigger", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			renames = append(renames, renameTrigger{from: from, to: candidate.After.(pgschema.Trigger)})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func equivalentTriggerForRename(from, to pgschema.Trigger) bool {
@@ -4743,22 +3790,10 @@ func renderDerivedTableChildRename(rename tableChildRename, table pgschema.Table
 	}
 }
 
-func resolveIndexRenames(changes []change.Change, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameIndex, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindIndex {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveIndexRenames(changes []change.Change, r *renameResolver) ([]change.Change, []renameIndex, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindIndex)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameIndex
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Index)
 		var candidates []change.Change
@@ -4773,35 +3808,16 @@ func resolveIndexRenames(changes []change.Change, resolver *protocol.Resolver, c
 		}
 		candidate := candidates[0]
 		to := candidate.After.(pgschema.Index)
-		question := protocol.Question{
-			ID: "rename_index:" + drop.ID.String(), Kind: "rename_index", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			renames = append(renames, renameIndex{from: from, to: to})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func equivalentIndexForRename(from, to pgschema.Index) bool {
@@ -4827,27 +3843,18 @@ func renderIndexRename(rename renameIndex) []protocol.Statement {
 func expandContractViolations(statements []protocol.Statement) []string {
 	var unsupported []string
 	for _, item := range statements {
-		if item.Manual == nil && stringIn(item.Hazards, "application_contract") && !stringIn(item.Hazards, "compatibility_removal") {
+		if item.Manual == nil && slices.Contains(item.Hazards, "application_contract") && !slices.Contains(item.Hazards, "compatibility_removal") {
 			unsupported = append(unsupported, "expand_contract_bridge_required:"+item.ID)
 			continue
 		}
 		upper := strings.ToUpper(item.SQL)
-		if item.Manual == nil && strings.Contains(upper, " ALTER COLUMN ") && strings.Contains(upper, " TYPE ") && !stringIn(item.Hazards, "enum_rewrite") && !stringIn(item.Hazards, "column_collation_change") && !stringIn(item.Hazards, "generated_type_change") {
+		if item.Manual == nil && strings.Contains(upper, " ALTER COLUMN ") && strings.Contains(upper, " TYPE ") && !slices.Contains(item.Hazards, "enum_rewrite") && !slices.Contains(item.Hazards, "column_collation_change") && !slices.Contains(item.Hazards, "generated_type_change") {
 			unsupported = append(unsupported, "expand_contract_type_bridge_required:"+item.ID)
 			continue
 		}
 	}
 	sort.Strings(unsupported)
 	return unsupported
-}
-
-func stringIn(values []string, wanted string) bool {
-	for _, value := range values {
-		if value == wanted {
-			return true
-		}
-	}
-	return false
 }
 
 func renderChange(item change.Change, current, desired *pgschema.Snapshot, createdTables map[pgschema.ID]bool, options Options, choices decisions) ([]protocol.Statement, []pgschema.ID, []string, error) {
@@ -4942,8 +3949,8 @@ func routineDropCircular(routine pgschema.Routine, current, desired *pgschema.Sn
 	if !droppedRelationDependency {
 		return false
 	}
-	for _, id := range current.IDs() {
-		if id.Kind != pgschema.KindTable || !containsID(current.Dependencies(id), routine.ObjectID()) {
+	for _, id := range current.Dependents(routine.ObjectID()) {
+		if id.Kind != pgschema.KindTable {
 			continue
 		}
 		if _, retained := desired.Object(id); !retained {
@@ -5059,7 +4066,7 @@ func renderCreate(object pgschema.Object, desired *pgschema.Snapshot, createdTab
 		}
 		return statements, nil, nil, nil
 	case pgschema.Table:
-		columns := tableColumns(desired, object.ObjectID())
+		columns := desired.Columns(object.ObjectID())
 		definitions := make([]string, 0, len(columns))
 		consumed := make([]pgschema.ID, 0, len(columns))
 		for _, column := range columns {
@@ -5599,8 +4606,8 @@ func renderRoutineReturnTypeChange(before, after pgschema.Routine, current, desi
 	}
 	var dependents []dependent
 	seen := make(map[pgschema.ID]bool)
-	for _, id := range current.IDs() {
-		if id == before.ObjectID() || !containsID(current.Dependencies(id), before.ObjectID()) {
+	for _, id := range current.Dependents(before.ObjectID()) {
+		if id == before.ObjectID() {
 			continue
 		}
 		object, _ := current.Object(id)
@@ -5614,14 +4621,14 @@ func renderRoutineReturnTypeChange(before, after pgschema.Routine, current, desi
 			return nil, nil, []string{"routine_return_type_dependent:" + id.String()}, nil
 		}
 		next, exists := desired.Object(id)
-		if !exists || !routineDependentEquivalent(object, next) || !containsID(desired.Dependencies(id), after.ObjectID()) {
+		if !exists || !routineDependentEquivalent(object, next) || !slices.Contains(desired.Dependencies(id), after.ObjectID()) {
 			return nil, nil, []string{"routine_return_type_changed_dependent:" + id.String()}, nil
 		}
 		dependents = append(dependents, dependent{id: id, before: object, after: next})
 		seen[id] = true
 	}
-	for _, id := range desired.IDs() {
-		if id == after.ObjectID() || !containsID(desired.Dependencies(id), after.ObjectID()) || seen[id] {
+	for _, id := range desired.Dependents(after.ObjectID()) {
+		if id == after.ObjectID() || seen[id] {
 			continue
 		}
 		if object, _ := desired.Object(id); object != nil {
@@ -6149,7 +5156,7 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 			if !exists {
 				return nil, nil, []string{"partition_reconfiguration:" + next.ObjectID().String()}, nil
 			}
-			return []protocol.Statement{manualWorkStatement(work, "partition_reconfiguration", "data_movement", "access_exclusive_lock")}, nil, nil, nil
+			return manualWorkStatements(work, protocol.PhaseContract, "partition_reconfiguration", "data_movement", "access_exclusive_lock"), nil, nil, nil
 		}
 		var statements []protocol.Statement
 		if !reflect.DeepEqual(before.PartitionOf, next.PartitionOf) {
@@ -6175,7 +5182,7 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 				if !exists {
 					return nil, nil, []string{"partition_reconfiguration:" + next.ObjectID().String()}, nil
 				}
-				statements = append(statements, manualWorkStatement(work, "partition_reconfiguration", "data_movement", "access_exclusive_lock"))
+				statements = append(statements, manualWorkStatements(work, protocol.PhaseContract, "partition_reconfiguration", "data_movement", "access_exclusive_lock")...)
 			}
 		}
 		if before.Unlogged != next.Unlogged {
@@ -6379,7 +5386,7 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 			return nil, nil, []string{"extension_change:" + after.ObjectID().String()}, nil
 		}
 		var statements []protocol.Statement
-		if before.Version != next.Version && !stringIn(options.IgnoreExtensionVersions, next.Name) {
+		if before.Version != next.Version && !slices.Contains(options.IgnoreExtensionVersions, next.Name) {
 			sql := "ALTER EXTENSION " + quote(next.Name) + " UPDATE TO " + literal(next.Version) + ";"
 			statements = append(statements, statement(sql, "contract", "review", true, "extension_update"))
 		}
@@ -6619,60 +5626,55 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 		if constraintUsesMatchPartial(next) {
 			return nil, nil, []string{"foreign_key_match_partial:" + next.ObjectID().String()}, nil
 		}
-		beforeNoComment, nextNoComment := before, next
-		beforeNoComment.Comment, nextNoComment.Comment = nil, nil
-		if constraintsEqualIgnoringValidation(beforeNoComment, nextNoComment) && before.Validated != next.Validated {
-			if next.Validated {
-				sql := "ALTER TABLE " + qualified(next.Table.Schema, next.Table.Name) + " VALIDATE CONSTRAINT " + quote(next.Name) + ";"
-				return []protocol.Statement{statement(sql, "expand", "review", true, "table_scan", "share_update_exclusive_lock")}, nil, nil, nil
-			}
-			// PostgreSQL cannot mark a validated constraint NOT VALID in place.
-			// Let the ordinary structural-difference path below rebuild it with
-			// the desired NOT VALID definition.
+		if sameConstraintExceptComment(before, next) {
+			return renderConstraintComment(next, before.Comment, next.Comment), nil, nil, nil
 		}
-		if !reflect.DeepEqual(beforeNoComment, nextNoComment) {
-			if before.Type != next.Type {
-				return renderUnknownConstraintKindReplacement(before, next, current)
-			}
-			if before.Type == pgschema.ConstraintCheck && next.Type == pgschema.ConstraintCheck {
-				statements, unsupported := renderCheckConstraintReplacement(before, next, current, desired)
-				if len(unsupported) > 0 {
-					return nil, nil, unsupported, nil
-				}
-				return statements, nil, nil, nil
-			}
-			if before.Type == pgschema.ConstraintForeign && next.Type == pgschema.ConstraintForeign {
-				return renderForeignKeyAcceptanceReplacement(before, next, desired), nil, nil, nil
-			}
-			if uniqueConstraintAcceptanceWider(before, next, current, desired) {
-				return renderRelaxedUniqueConstraintReplacement(before, next, current, desired, options)
-			}
-			if before.Type == next.Type && (before.Type == pgschema.ConstraintUnique || before.Type == pgschema.ConstraintPrimary) &&
-				!uniqueConstraintAcceptanceWider(next, before, desired, current) {
-				return renderUnknownKeyConstraintReplacement(before, next, current, desired, options)
-			}
-			if before.Type == pgschema.ConstraintExclusion && next.Type == pgschema.ConstraintExclusion {
-				return renderUnknownExclusionConstraintReplacement(before, next, current)
-			}
-			if options.ConcurrentIndexes && (before.Type == pgschema.ConstraintPrimary || before.Type == pgschema.ConstraintUnique) && (next.Type == pgschema.ConstraintPrimary || next.Type == pgschema.ConstraintUnique) {
-				statements, consumed, unsupported, err := renderContinuousConstraintReplacement(before, next, current, desired)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				if len(unsupported) == 0 {
-					return statements, consumed, nil, nil
-				}
+		// Removing validation requires a rebuild. Adding it can be done in place.
+		if !before.Validated && next.Validated && constraintsEqualIgnoringValidation(before, next) {
+			sql := "ALTER TABLE " + qualified(next.Table.Schema, next.Table.Name) + " VALIDATE CONSTRAINT " + quote(next.Name) + ";"
+			statements := []protocol.Statement{statement(sql, "expand", "review", true, "table_scan", "share_update_exclusive_lock")}
+			return append(statements, renderConstraintComment(next, before.Comment, next.Comment)...), nil, nil, nil
+		}
+		if before.Type != next.Type {
+			return renderUnknownConstraintKindReplacement(before, next, current)
+		}
+		if before.Type == pgschema.ConstraintCheck && next.Type == pgschema.ConstraintCheck {
+			statements, unsupported := renderCheckConstraintReplacement(before, next, current, desired)
+			if len(unsupported) > 0 {
 				return nil, nil, unsupported, nil
-			}
-			drop := withPhase(renderDrop(before), "contract", "review", "constraint_rebuild", "blocking_lock")
-			add := withPhase(renderConstraintCreate(next), "contract", "review", "constraint_rebuild")
-			statements := append(drop, add...)
-			if next.Comment != nil {
-				statements = append(statements, statement("COMMENT ON CONSTRAINT "+quote(next.Name)+" ON "+qualified(next.Table.Schema, next.Table.Name)+" IS "+literal(*next.Comment)+";", "contract", "safe", true, "constraint_rebuild"))
 			}
 			return statements, nil, nil, nil
 		}
-		return renderConstraintComment(next, before.Comment, next.Comment), nil, nil, nil
+		if before.Type == pgschema.ConstraintForeign && next.Type == pgschema.ConstraintForeign {
+			return renderForeignKeyAcceptanceReplacement(before, next, desired), nil, nil, nil
+		}
+		if uniqueConstraintAcceptanceWider(before, next, current, desired) {
+			return renderRelaxedUniqueConstraintReplacement(before, next, current, desired, options)
+		}
+		if before.Type == next.Type && (before.Type == pgschema.ConstraintUnique || before.Type == pgschema.ConstraintPrimary) &&
+			!uniqueConstraintAcceptanceWider(next, before, desired, current) {
+			return renderUnknownKeyConstraintReplacement(before, next, current, desired, options)
+		}
+		if before.Type == pgschema.ConstraintExclusion && next.Type == pgschema.ConstraintExclusion {
+			return renderUnknownExclusionConstraintReplacement(before, next, current)
+		}
+		if options.ConcurrentIndexes && (before.Type == pgschema.ConstraintPrimary || before.Type == pgschema.ConstraintUnique) && (next.Type == pgschema.ConstraintPrimary || next.Type == pgschema.ConstraintUnique) {
+			statements, consumed, unsupported, err := renderContinuousConstraintReplacement(before, next, current, desired)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if len(unsupported) == 0 {
+				return statements, consumed, nil, nil
+			}
+			return nil, nil, unsupported, nil
+		}
+		drop := withPhase(renderDrop(before), "contract", "review", "constraint_rebuild", "blocking_lock")
+		add := withPhase(renderConstraintCreate(next), "contract", "review", "constraint_rebuild")
+		statements := append(drop, add...)
+		if next.Comment != nil {
+			statements = append(statements, statement("COMMENT ON CONSTRAINT "+quote(next.Name)+" ON "+qualified(next.Table.Schema, next.Table.Name)+" IS "+literal(*next.Comment)+";", "contract", "safe", true, "constraint_rebuild"))
+		}
+		return statements, nil, nil, nil
 	default:
 		return nil, nil, []string{"modify:" + after.ObjectID().String()}, nil
 	}
@@ -6819,7 +5821,9 @@ func renderContinuousConstraintReplacement(before, after pgschema.Constraint, cu
 		statements = append(statements, renderCoordinatedReplicaIdentityDefault(replicaIdentity.before.Table))
 	}
 	for _, foreignKey := range foreignKeys {
-		statements = append(statements, renderCoordinatedForeignKeyDrop(foreignKey.before))
+		drop := renderCoordinatedForeignKeyDrop(foreignKey.before)
+		drop.TransitionID = foreignKey.transitionID
+		statements = append(statements, drop)
 	}
 	statements = append(statements,
 		withTimeoutGuidance(statement(dropSQL, "contract", "review", true, "continuous_constraint_replacement", "brief_constraint_swap", "access_exclusive_lock"), 30000, 3000),
@@ -6839,7 +5843,11 @@ func renderContinuousConstraintReplacement(before, after pgschema.Constraint, cu
 		if foreignKey.after == nil {
 			continue
 		}
-		statements = append(statements, renderCoordinatedForeignKeyAdd(*foreignKey.after)...)
+		add := renderCoordinatedForeignKeyAdd(*foreignKey.after)
+		for i := range add {
+			add[i].TransitionID = foreignKey.transitionID
+		}
+		statements = append(statements, add...)
 	}
 	if contractStart < len(statements) {
 		statements[contractStart].BatchBoundaryBefore = true
@@ -6861,8 +5869,9 @@ func backingIndexForConstraint(snapshot *pgschema.Snapshot, constraint pgschema.
 }
 
 type coordinatedForeignKey struct {
-	before pgschema.Constraint
-	after  *pgschema.Constraint
+	before       pgschema.Constraint
+	after        *pgschema.Constraint
+	transitionID string
 }
 
 type coordinatedReplicaIdentity struct {
@@ -6904,8 +5913,8 @@ func coordinatedConstraintForeignKeys(before, after pgschema.Constraint, current
 	var foreignKeys []coordinatedForeignKey
 	var consumed []pgschema.ID
 	var unsupported []string
-	for _, id := range current.IDs() {
-		if id == before.ObjectID() || !containsID(current.Dependencies(id), before.ObjectID()) {
+	for _, id := range current.Dependents(before.ObjectID()) {
+		if id == before.ObjectID() {
 			continue
 		}
 		object, exists := current.Object(id)
@@ -6928,6 +5937,9 @@ func coordinatedConstraintForeignKeys(before, after pgschema.Constraint, current
 				continue
 			}
 			entry.after = &afterConstraint
+			if afterConstraint.Validated && !sameConstraintExceptComment(constraint, afterConstraint) {
+				entry.transitionID = id.String()
+			}
 		}
 		foreignKeys = append(foreignKeys, entry)
 		consumed = append(consumed, id)
@@ -6952,7 +5964,8 @@ func coordinatedConstraintChangeIDs(changes []change.Change, current, desired *p
 		after, afterOK := item.After.(pgschema.Constraint)
 		if !beforeOK || !afterOK || before.Parent != nil || after.Parent != nil ||
 			(before.Type != pgschema.ConstraintPrimary && before.Type != pgschema.ConstraintUnique) ||
-			(after.Type != pgschema.ConstraintPrimary && after.Type != pgschema.ConstraintUnique) {
+			(after.Type != pgschema.ConstraintPrimary && after.Type != pgschema.ConstraintUnique) ||
+			sameConstraintExceptComment(before, after) {
 			continue
 		}
 		foreignKeys, _, unsupported := coordinatedConstraintForeignKeys(before, after, current, desired)
@@ -7017,8 +6030,8 @@ func hasChangedDependents(current, desired *pgschema.Snapshot, dependency pgsche
 		if snapshot == nil {
 			continue
 		}
-		for _, id := range snapshot.IDs() {
-			if id == dependency || !containsID(snapshot.Dependencies(id), dependency) {
+		for _, id := range snapshot.Dependents(dependency) {
+			if id == dependency {
 				continue
 			}
 			// Any external dependent can prevent DROP CONSTRAINT or observe the
@@ -7227,32 +6240,27 @@ func materializedViewRequiresRebuild(before, after pgschema.View) bool {
 	return !reflect.DeepEqual(before, after)
 }
 
-type dependentViewDepth struct {
-	before pgschema.View
-	after  pgschema.View
-	depth  int
-}
-
 func renderMaterializedViewRebuildClosure(before, after pgschema.View, current, desired *pgschema.Snapshot, options Options) ([]protocol.Statement, []pgschema.ID, []string, error) {
-	dependents, safe := unchangedDependentViewClosure(current, desired, before.ObjectID())
-	if !safe {
-		return nil, nil, []string{"materialized_view_changed_dependent:" + after.ObjectID().String()}, nil
+	root := before.ObjectID()
+	dependents, unsupported := orderedTypedDerivedViews(current, dependentViewsForRoot(current, root), root)
+	if len(unsupported) > 0 {
+		return nil, nil, unsupported, nil
+	}
+	views := []pgschema.View{after}
+	var consumed []pgschema.ID
+	for _, dependent := range dependents {
+		next, ok := desired.Object(dependent.ObjectID())
+		if !ok || !reflect.DeepEqual(dependent, next) {
+			return nil, nil, []string{"materialized_view_changed_dependent:" + after.ObjectID().String()}, nil
+		}
+		views = append(views, dependent)
 	}
 	var statements []protocol.Statement
-	consumed := make([]pgschema.ID, 0, len(dependents))
-	for index := len(dependents) - 1; index >= 0; index-- {
-		dependent := dependents[index]
-		statements = append(statements, withPhase(renderDrop(dependent.before), "contract", "dangerous", "materialized_view_rebuild", "data_loss", "blocking_lock")...)
-		consumed = append(consumed, dependent.before.ObjectID())
+	for i := len(dependents) - 1; i >= 0; i-- {
+		statements = append(statements, withPhase(renderDrop(dependents[i]), "contract", "dangerous", "materialized_view_rebuild", "data_loss", "blocking_lock")...)
+		consumed = append(consumed, dependents[i].ObjectID())
 	}
 	statements = append(statements, withPhase(renderDrop(before), "contract", "dangerous", "materialized_view_rebuild", "data_loss", "blocking_lock")...)
-	views := append([]pgschema.View{after}, func() []pgschema.View {
-		result := make([]pgschema.View, 0, len(dependents))
-		for _, dependent := range dependents {
-			result = append(result, dependent.after)
-		}
-		return result
-	}()...)
 	for _, view := range views {
 		created, _, unsupported, err := renderCreate(view, pgschema.New(), nil, options)
 		if err != nil {
@@ -7279,59 +6287,16 @@ func renderMaterializedViewRebuildClosure(before, after pgschema.View, current, 
 	return statements, consumed, nil, nil
 }
 
-func unchangedDependentViewClosure(current, desired *pgschema.Snapshot, base pgschema.ID) ([]dependentViewDepth, bool) {
-	if current == nil || desired == nil {
-		return nil, true
-	}
-	depths := map[pgschema.ID]int{base: 0}
-	dependents := make(map[pgschema.ID]dependentViewDepth)
-	changed := true
-	for changed {
-		changed = false
-		for _, object := range current.Objects() {
-			view, ok := object.(pgschema.View)
-			if !ok || view.ObjectID() == base {
-				continue
-			}
-			depth := 0
-			for _, dependency := range current.Dependencies(view.ObjectID()) {
-				if dependencyDepth, exists := depths[dependency]; exists && dependencyDepth+1 > depth {
-					depth = dependencyDepth + 1
-				}
-			}
-			if depth == 0 {
-				continue
-			}
-			afterObject, exists := desired.Object(view.ObjectID())
-			after, afterIsView := afterObject.(pgschema.View)
-			if !exists || !afterIsView || !reflect.DeepEqual(view, after) {
-				return nil, false
-			}
-			if previous, exists := depths[view.ObjectID()]; !exists || depth > previous {
-				depths[view.ObjectID()] = depth
-				dependents[view.ObjectID()] = dependentViewDepth{before: view, after: after, depth: depth}
-				changed = true
-			}
-		}
-	}
-	result := make([]dependentViewDepth, 0, len(dependents))
-	for _, dependent := range dependents {
-		result = append(result, dependent)
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].depth != result[j].depth {
-			return result[i].depth < result[j].depth
-		}
-		return result[i].before.ObjectID().String() < result[j].before.ObjectID().String()
-	})
-	return result, true
+func sameConstraintExceptComment(before, after pgschema.Constraint) bool {
+	before.Comment, after.Comment = nil, nil
+	return reflect.DeepEqual(before, after)
 }
 
 func constraintsEqualIgnoringValidation(before, after pgschema.Constraint) bool {
 	before.Validated, after.Validated = false, false
-	before.Definition = strings.ReplaceAll(before.Definition, " NOT VALID", "")
-	after.Definition = strings.ReplaceAll(after.Definition, " NOT VALID", "")
-	return reflect.DeepEqual(before, after)
+	before.Definition = strings.TrimSuffix(before.Definition, " NOT VALID")
+	after.Definition = strings.TrimSuffix(after.Definition, " NOT VALID")
+	return sameConstraintExceptComment(before, after)
 }
 
 func renderDomainConstraintAdd(domain pgschema.Domain, constraint pgschema.DomainConstraint) (string, string) {
@@ -7670,8 +6635,8 @@ func enumRewriteColumns(snapshot *pgschema.Snapshot, enumID pgschema.ID) (map[pg
 		return columns, nil
 	}
 	var unsupported []string
-	for _, id := range snapshot.IDs() {
-		if id == enumID || !containsID(snapshot.Dependencies(id), enumID) {
+	for _, id := range snapshot.Dependents(enumID) {
+		if id == enumID {
 			continue
 		}
 		object, _ := snapshot.Object(id)
@@ -7690,8 +6655,8 @@ func enumRewriteColumns(snapshot *pgschema.Snapshot, enumID pgschema.ID) (map[pg
 		}
 	}
 	for id := range columns {
-		for _, dependentID := range snapshot.IDs() {
-			if dependentID == id || !containsID(snapshot.Dependencies(dependentID), id) {
+		for _, dependentID := range snapshot.Dependents(id) {
+			if dependentID == id {
 				continue
 			}
 			unsupported = append(unsupported, "enum_rewrite_column_dependent:"+dependentID.String())
@@ -8259,17 +7224,6 @@ func routineRenameChangesSemantics(before, after pgschema.Routine) bool {
 	return !reflect.DeepEqual(before, after)
 }
 
-func dependsOnTableRenameTarget(snapshot *pgschema.Snapshot, object pgschema.ID, renames []renameTable) bool {
-	if snapshot == nil || len(renames) == 0 {
-		return false
-	}
-	targets := make(map[pgschema.ID]bool, len(renames))
-	for _, rename := range renames {
-		targets[rename.to.ObjectID()] = true
-	}
-	return dependsOnAny(snapshot, object, targets)
-}
-
 // Table-rename resolution deliberately retargets new and modified columns to
 // the old physical table so those prerequisites run before the compatibility
 // view is removed and the table assumes its desired identity.
@@ -8332,13 +7286,12 @@ func dependentNeutralColumnChange(item change.Change) bool {
 	return reflect.DeepEqual(before, after)
 }
 
-func dependsOnContractProvider(snapshot *pgschema.Snapshot, object pgschema.ID, providers map[pgschema.ID]bool) bool {
-	return dependsOnAny(snapshot, object, providers)
-}
-
 func dependsOnAny(snapshot *pgschema.Snapshot, object pgschema.ID, targets map[pgschema.ID]bool) bool {
+	if len(targets) == 0 {
+		return false
+	}
 	seen := map[pgschema.ID]bool{object: true}
-	stack := append([]pgschema.ID(nil), snapshot.Dependencies(object)...)
+	stack := snapshot.Dependencies(object)
 	for len(stack) > 0 {
 		last := len(stack) - 1
 		dependency := stack[last]
@@ -8795,7 +7748,7 @@ func partitionShadowDDL(snapshot *pgschema.Snapshot, tables []pgschema.Table, na
 			prefix = "CREATE UNLOGGED TABLE "
 		}
 		if table.PartitionOf == nil {
-			columns := tableColumns(snapshot, table.ObjectID())
+			columns := snapshot.Columns(table.ObjectID())
 			definitions := make([]string, 0, len(columns))
 			for _, column := range columns {
 				definitions = append(definitions, renderColumn(column))
@@ -8819,7 +7772,7 @@ func partitionShadowDDL(snapshot *pgschema.Snapshot, tables []pgschema.Table, na
 		if table.Comment != nil {
 			create = append(create, "COMMENT ON TABLE "+name+" IS "+literal(*table.Comment)+";")
 		}
-		for _, column := range tableColumns(snapshot, table.ObjectID()) {
+		for _, column := range snapshot.Columns(table.ObjectID()) {
 			if column.Comment != nil {
 				create = append(create, "COMMENT ON COLUMN "+name+"."+quote(column.Name)+" IS "+literal(*column.Comment)+";")
 			}
@@ -8896,7 +7849,7 @@ func partitionKeyCoverageEvidence(snapshot *pgschema.Snapshot, tables []pgschema
 			columns, parsed := constraintKeyColumns(constraint.Definition)
 			covered := provable && parsed
 			for _, partitionColumn := range required {
-				if !stringIn(columns, partitionColumn) {
+				if !slices.Contains(columns, partitionColumn) {
 					covered = false
 				}
 			}
@@ -8915,7 +7868,7 @@ func partitionKeyCoverageEvidence(snapshot *pgschema.Snapshot, tables []pgschema
 
 func partitionCopyColumns(snapshot *pgschema.Snapshot, table pgschema.ID) []string {
 	var result []string
-	for _, column := range tableColumns(snapshot, table) {
+	for _, column := range snapshot.Columns(table) {
 		if column.Generated == nil {
 			result = append(result, column.Name)
 		}
@@ -9061,14 +8014,7 @@ func partitionCutoverSQL(current, desired *pgschema.Snapshot, currentTree, desir
 func partitionTypedDependencyClosure(current, desired *pgschema.Snapshot, currentRoot, desiredRoot pgschema.ID, options Options) (string, string) {
 	currentViews := dependentViewsForRoot(current, currentRoot)
 	desiredViews := dependentViewsForRoot(desired, desiredRoot)
-	for id := range currentViews {
-		if object, exists := desired.Object(id); exists {
-			if _, ok := object.(pgschema.View); ok {
-				desiredViews[id] = true
-			}
-		}
-	}
-	desiredViews = dependentViewsForViewSeeds(desired, desiredViews)
+	includeRetainedViews(desired, currentViews, desiredViews)
 	currentOrder, currentUnsupported := orderedTypedDerivedViews(current, currentViews, currentRoot)
 	desiredOrder, desiredUnsupported := orderedTypedDerivedViews(desired, desiredViews, desiredRoot)
 	if len(currentUnsupported) > 0 || len(desiredUnsupported) > 0 {
@@ -9076,14 +8022,14 @@ func partitionTypedDependencyClosure(current, desired *pgschema.Snapshot, curren
 	}
 	var drops, recreates []string
 	for index := len(currentOrder) - 1; index >= 0; index-- {
-		for _, statement := range renderDrop(currentOrder[index].view) {
+		for _, statement := range renderDrop(currentOrder[index]) {
 			drops = append(drops, statement.SQL)
 		}
 	}
 	for _, node := range desiredOrder {
-		statements, _, unsupported, err := renderCreate(node.view, desired, nil, options)
+		statements, _, unsupported, err := renderCreate(node, desired, nil, options)
 		if err != nil || len(unsupported) > 0 {
-			recreates = append(recreates, "-- ONWARDPG TODO: recreate "+node.view.ObjectID().String()+" from its typed desired definition.")
+			recreates = append(recreates, "-- ONWARDPG TODO: recreate "+node.ObjectID().String()+" from its typed desired definition.")
 			continue
 		}
 		for _, statement := range statements {
@@ -9093,11 +8039,11 @@ func partitionTypedDependencyClosure(current, desired *pgschema.Snapshot, curren
 			associated := false
 			switch object := object.(type) {
 			case pgschema.Index:
-				associated = object.Table == node.view.ObjectID()
+				associated = object.Table == node.ObjectID()
 			case pgschema.Trigger:
-				associated = object.Table == node.view.ObjectID()
+				associated = object.Table == node.ObjectID()
 			case pgschema.TablePrivilege:
-				associated = object.Table == node.view.ObjectID()
+				associated = object.Table == node.ObjectID()
 			}
 			if !associated {
 				continue
@@ -9394,14 +8340,9 @@ func preservedValidatedNotNullCheck(current, desired *pgschema.Snapshot, column 
 	return "", false
 }
 
-type typedDerivedView struct {
-	view  pgschema.View
-	depth int
-}
-
 type columnDerivedViewClosure struct {
-	current     []typedDerivedView
-	desired     []typedDerivedView
+	current     []pgschema.View
+	desired     []pgschema.View
 	objectIDs   map[pgschema.ID]bool
 	unsupported []string
 }
@@ -9461,7 +8402,7 @@ func renderColumnDerivedViewClosure(before, after pgschema.Column, current, desi
 	}
 	var drops []protocol.Statement
 	for index := len(closure.current) - 1; index >= 0; index-- {
-		view := closure.current[index].view
+		view := closure.current[index]
 		hazards := []string{"derived_object_rebuild", "blocking_lock"}
 		if view.Materialized {
 			hazards = append(hazards, "materialized_view_rebuild", "stored_data_recomputed")
@@ -9469,8 +8410,7 @@ func renderColumnDerivedViewClosure(before, after pgschema.Column, current, desi
 		drops = append(drops, withPhase(renderDrop(view), protocol.PhaseContract, "review", hazards...)...)
 	}
 	var recreates []protocol.Statement
-	for _, node := range closure.desired {
-		view := node.view
+	for _, view := range closure.desired {
 		created, _, unsupported, err := renderCreate(view, desired, nil, options)
 		if err != nil {
 			return nil, nil, nil, nil, err
@@ -9530,18 +8470,7 @@ func buildColumnDerivedViewClosure(before, after pgschema.Column, current, desir
 	}
 	currentViews := dependentViewsForRoot(current, before.ObjectID())
 	desiredViews := dependentViewsForRoot(desired, after.ObjectID())
-	desiredSeeds := make(map[pgschema.ID]bool)
-	for id := range desiredViews {
-		desiredSeeds[id] = true
-	}
-	for id := range currentViews {
-		if object, exists := desired.Object(id); exists {
-			if _, ok := object.(pgschema.View); ok {
-				desiredSeeds[id] = true
-			}
-		}
-	}
-	desiredViews = dependentViewsForViewSeeds(desired, desiredSeeds)
+	includeRetainedViews(desired, currentViews, desiredViews)
 	closure.current, closure.unsupported = orderedTypedDerivedViews(current, currentViews, after.ObjectID())
 	if len(closure.unsupported) > 0 {
 		return closure
@@ -9555,8 +8484,8 @@ func buildColumnDerivedViewClosure(before, after pgschema.Column, current, desir
 		for _, associated := range derivedRelationSecondaryObjectIDs(current, id) {
 			closure.objectIDs[associated] = true
 		}
-		for _, dependentID := range current.IDs() {
-			if dependentID == id || !containsID(current.Dependencies(dependentID), id) || currentViews[dependentID] {
+		for _, dependentID := range current.Dependents(id) {
+			if dependentID == id || currentViews[dependentID] {
 				continue
 			}
 			object, _ := current.Object(dependentID)
@@ -9585,115 +8514,91 @@ func buildColumnDerivedViewClosure(before, after pgschema.Column, current, desir
 }
 
 func dependentViewsForRoot(snapshot *pgschema.Snapshot, root pgschema.ID) map[pgschema.ID]bool {
-	reached := map[pgschema.ID]bool{root: true}
-	if root.Kind == pgschema.KindColumn {
-		reached[(pgschema.Table{Schema: root.Schema, Name: root.Name}).ObjectID()] = true
-	} else if root.Kind == pgschema.KindTable {
-		for _, object := range snapshot.Objects() {
-			if column, ok := object.(pgschema.Column); ok && column.Table == root {
-				reached[column.ObjectID()] = true
-			}
+	roots := []pgschema.ID{root}
+	switch root.Kind {
+	case pgschema.KindColumn:
+		roots = append(roots, (pgschema.Table{Schema: root.Schema, Name: root.Name}).ObjectID())
+	case pgschema.KindTable:
+		for _, column := range snapshot.Columns(root) {
+			roots = append(roots, column.ObjectID())
 		}
 	}
 	views := make(map[pgschema.ID]bool)
-	changed := true
-	for changed {
-		changed = false
-		for _, object := range snapshot.Objects() {
-			view, ok := object.(pgschema.View)
-			if !ok || views[view.ObjectID()] {
-				continue
-			}
-			for _, dependency := range snapshot.Dependencies(view.ObjectID()) {
-				if reached[dependency] {
-					views[view.ObjectID()] = true
-					reached[view.ObjectID()] = true
-					changed = true
-					break
-				}
-			}
-		}
-	}
+	includeDependentViews(snapshot, views, roots)
 	return views
 }
 
-func dependentViewsForViewSeeds(snapshot *pgschema.Snapshot, seeds map[pgschema.ID]bool) map[pgschema.ID]bool {
-	views := make(map[pgschema.ID]bool, len(seeds))
-	for id := range seeds {
-		views[id] = true
+// A retained view may no longer refer to the root in its new definition.
+// It still has to be recreated with its new dependents.
+func includeRetainedViews(desired *pgschema.Snapshot, current, views map[pgschema.ID]bool) {
+	var added []pgschema.ID
+	for id := range current {
+		if _, exists := desired.Object(id); exists && !views[id] {
+			views[id] = true
+			added = append(added, id)
+		}
 	}
-	changed := true
-	for changed {
-		changed = false
-		for _, object := range snapshot.Objects() {
-			view, ok := object.(pgschema.View)
-			if !ok || views[view.ObjectID()] {
-				continue
-			}
-			for _, dependency := range snapshot.Dependencies(view.ObjectID()) {
-				if views[dependency] {
-					views[view.ObjectID()] = true
-					changed = true
-					break
-				}
+	includeDependentViews(desired, views, added)
+}
+
+func includeDependentViews(snapshot *pgschema.Snapshot, views map[pgschema.ID]bool, queue []pgschema.ID) {
+	for i := 0; i < len(queue); i++ {
+		for _, id := range snapshot.Dependents(queue[i]) {
+			if !views[id] && (id.Kind == pgschema.KindView || id.Kind == pgschema.KindMatView) {
+				views[id] = true
+				queue = append(queue, id)
 			}
 		}
 	}
-	return views
 }
 
-func orderedTypedDerivedViews(snapshot *pgschema.Snapshot, included map[pgschema.ID]bool, root pgschema.ID) ([]typedDerivedView, []string) {
-	depths := make(map[pgschema.ID]int, len(included))
-	remaining := make(map[pgschema.ID]bool, len(included))
+// Walk each edge once per direction. A view becomes ready after its
+// deepest prerequisite, and anything left over belongs to a blocked chain.
+func orderedTypedDerivedViews(snapshot *pgschema.Snapshot, included map[pgschema.ID]bool, root pgschema.ID) ([]pgschema.View, []string) {
+	pending := make(map[pgschema.ID]int, len(included))
+	depth := make(map[pgschema.ID]int, len(included))
+	var ready []pgschema.ID
 	for id := range included {
-		remaining[id] = true
-	}
-	for len(remaining) > 0 {
-		progress := false
-		for _, id := range sortedIDKeys(remaining) {
-			object, exists := snapshot.Object(id)
-			view, ok := object.(pgschema.View)
-			if !exists || !ok {
-				return nil, []string{"derived_view_closure_object:" + id.String()}
+		for _, dependency := range snapshot.Dependencies(id) {
+			if included[dependency] {
+				pending[id]++
 			}
-			depth := 1
-			ready := true
-			for _, dependency := range snapshot.Dependencies(id) {
-				if !included[dependency] {
-					continue
-				}
-				dependencyDepth, resolved := depths[dependency]
-				if !resolved {
-					ready = false
-					break
-				}
-				if dependencyDepth+1 > depth {
-					depth = dependencyDepth + 1
-				}
-			}
-			if !ready {
-				continue
-			}
-			depths[id] = depth
-			delete(remaining, id)
-			progress = true
-			_ = view
 		}
-		if !progress {
-			return nil, []string{"derived_view_dependency_cycle:" + root.String()}
+		if pending[id] == 0 {
+			ready = append(ready, id)
 		}
 	}
-	result := make([]typedDerivedView, 0, len(included))
-	for id, depth := range depths {
-		object, _ := snapshot.Object(id)
-		result = append(result, typedDerivedView{view: object.(pgschema.View), depth: depth})
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].depth != result[j].depth {
-			return result[i].depth < result[j].depth
+	for i := 0; i < len(ready); i++ {
+		id := ready[i]
+		for _, next := range snapshot.Dependents(id) {
+			if included[next] {
+				depth[next] = max(depth[next], depth[id]+1)
+				pending[next]--
+				if pending[next] == 0 {
+					ready = append(ready, next)
+				}
+			}
 		}
-		return result[i].view.ObjectID().String() < result[j].view.ObjectID().String()
+	}
+	if len(ready) != len(included) {
+		return nil, []string{"derived_view_dependency_cycle:" + root.String()}
+	}
+	sort.Slice(ready, func(i, j int) bool {
+		a, b := ready[i], ready[j]
+		if depth[a] != depth[b] {
+			return depth[a] < depth[b]
+		}
+		return a.String() < b.String()
 	})
+	result := make([]pgschema.View, 0, len(ready))
+	for _, id := range ready {
+		object, _ := snapshot.Object(id)
+		view, ok := object.(pgschema.View)
+		if !ok {
+			return nil, []string{"derived_view_closure_object:" + id.String()}
+		}
+		result = append(result, view)
+	}
 	return result, nil
 }
 
@@ -9752,69 +8657,18 @@ func isSimpleNotNullCheck(definition, columnName string) bool {
 	if strings.HasSuffix(strings.ToUpper(expression), " NOT VALID") {
 		expression = strings.TrimSpace(expression[:len(expression)-len(" NOT VALID")])
 	}
-	for {
-		stripped, ok := stripOuterSQLParentheses(expression)
-		if !ok {
-			break
-		}
-		expression = stripped
-	}
-	compact := strings.Join(strings.Fields(expression), "")
-	const predicate = "ISNOTNULL"
-	if len(compact) <= len(predicate) || !strings.EqualFold(compact[len(compact)-len(predicate):], predicate) {
-		return false
-	}
-	identifier := compact[:len(compact)-len(predicate)]
-	quotedIdentifier := strings.Join(strings.Fields(quote(columnName)), "")
-	return identifier == strings.Join(strings.Fields(columnName), "") || identifier == quotedIdentifier
-}
-
-func stripOuterSQLParentheses(expression string) (string, bool) {
-	expression = strings.TrimSpace(expression)
-	if len(expression) < 2 || expression[0] != '(' || expression[len(expression)-1] != ')' {
-		return expression, false
-	}
-	depth := 0
-	inQuote := false
-	for index := 0; index < len(expression); index++ {
-		character := expression[index]
-		if character == '\'' {
-			if inQuote && index+1 < len(expression) && expression[index+1] == '\'' {
-				index++
-				continue
-			}
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote {
-			continue
-		}
-		switch character {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 && index != len(expression)-1 {
-				return expression, false
-			}
-			if depth < 0 {
-				return expression, false
-			}
-		}
-	}
-	if depth != 0 || inQuote {
-		return expression, false
-	}
-	return strings.TrimSpace(expression[1 : len(expression)-1]), true
+	match := checkNotNullPattern.FindStringSubmatch(pgschema.StripOuterParentheses(expression))
+	return match != nil && unquoteCheckIdentifier(match[1]) == columnName
 }
 
 func droppingPrimaryKeyForColumn(current, desired *pgschema.Snapshot, column pgschema.ID) bool {
 	if current == nil || desired == nil {
 		return false
 	}
-	for _, object := range current.Objects() {
+	for _, id := range current.Dependents(column) {
+		object, _ := current.Object(id)
 		constraint, ok := object.(pgschema.Constraint)
-		if !ok || constraint.Type != pgschema.ConstraintPrimary || !containsID(current.Dependencies(constraint.ObjectID()), column) {
+		if !ok || constraint.Type != pgschema.ConstraintPrimary {
 			continue
 		}
 		afterObject, exists := desired.Object(constraint.ObjectID())
@@ -9829,32 +8683,15 @@ func droppingPrimaryKeyForColumn(current, desired *pgschema.Snapshot, column pgs
 func dependentViewAndIndexIDs(current, desired *pgschema.Snapshot, dependency pgschema.ID) []string {
 	views := make(map[pgschema.ID]bool)
 	indexes := make(map[pgschema.ID]bool)
-	wholeRowDependency := pgschema.ID{}
-	if dependency.Kind == pgschema.KindColumn {
-		wholeRowDependency = (pgschema.Table{Schema: dependency.Schema, Name: dependency.Name}).ObjectID()
-	}
 	for _, snapshot := range []*pgschema.Snapshot{current, desired} {
 		if snapshot == nil {
 			continue
 		}
-		changed := true
-		for changed {
-			changed = false
-			for _, id := range snapshot.IDs() {
-				object, exists := snapshot.Object(id)
-				_, ok := object.(pgschema.View)
-				if !exists || !ok || views[id] {
-					continue
-				}
-				for _, candidate := range snapshot.Dependencies(id) {
-					if candidate == dependency || wholeRowDependency.Kind != "" && candidate == wholeRowDependency || views[candidate] {
-						views[id] = true
-						changed = true
-						break
-					}
-				}
-			}
+		roots := append(slices.Collect(maps.Keys(views)), dependency)
+		if dependency.Kind == pgschema.KindColumn {
+			roots = append(roots, (pgschema.Table{Schema: dependency.Schema, Name: dependency.Name}).ObjectID())
 		}
+		includeDependentViews(snapshot, views, roots)
 		for _, id := range snapshot.IDs() {
 			object, exists := snapshot.Object(id)
 			index, ok := object.(pgschema.Index)
@@ -10202,15 +9039,6 @@ func propagatedPartitionChildDrop(item change.Change, changes []change.Change) b
 		}
 		return true
 	}
-	// A partitioned primary/unique constraint owns its backing parent index;
-	// suppress descendants even when the parent-index change is itself implicit.
-	if parent.Kind == pgschema.KindIndex {
-		for _, candidate := range changes {
-			if candidate.Kind == change.Drop && candidate.ID == *parent && implicitConstraintIndexDrop(candidate, changes) {
-				return true
-			}
-		}
-	}
 	return false
 }
 
@@ -10305,22 +9133,6 @@ func coveredByParent(id pgschema.ID, schemas, tables map[pgschema.ID]bool) bool 
 		return true
 	}
 	return tables[(pgschema.View{Schema: id.Schema, Name: id.Name, Materialized: true}).ObjectID()]
-}
-
-func tableColumns(snapshot *pgschema.Snapshot, table pgschema.ID) []pgschema.Column {
-	var columns []pgschema.Column
-	for _, object := range snapshot.Objects() {
-		if column, ok := object.(pgschema.Column); ok && column.Table == table {
-			columns = append(columns, column)
-		}
-	}
-	sort.Slice(columns, func(i, j int) bool {
-		if columns[i].Position == columns[j].Position {
-			return columns[i].Name < columns[j].Name
-		}
-		return columns[i].Position < columns[j].Position
-	})
-	return columns
 }
 
 func indexesForRelation(snapshot *pgschema.Snapshot, relation pgschema.ID) []pgschema.Index {
@@ -10442,24 +9254,36 @@ func withTimeoutGuidance(statement protocol.Statement, statementTimeoutMS, lockT
 	return statement
 }
 
-func manualWorkStatement(work protocol.ManualWork, hazards ...string) protocol.Statement {
-	return manualWorkStatementPhase(work, protocol.PhaseContract, hazards...)
-}
-
-func manualWorkStatementPhase(work protocol.ManualWork, phase string, hazards ...string) protocol.Statement {
+func manualWorkSQL(work protocol.ManualWork) string {
 	lines := []string{"-- PRODUCT-SPECIFIC SQL: " + work.Summary}
 	for _, verification := range work.VerificationSQL {
 		lines = append(lines, "-- Verify: "+verification)
 	}
-	lines = append(lines, work.Statements...)
-	return protocol.Statement{
-		SQL: strings.Join(lines, "\n"), Phase: phase, Safety: "manual",
-		Hazards: hazards, Manual: &work, NonTransactional: work.ExecutionMode == "non_transactional" || work.ExecutionMode == protocol.ManualNontransactionalOnce,
-	}
+	return strings.Join(append(lines, work.Statements...), "\n")
 }
 
-func appendStatement(result *protocol.Result, item protocol.Statement) {
-	result.Statements = append(result.Statements, item)
+func manualWorkStatements(work protocol.ManualWork, phase string, hazards ...string) []protocol.Statement {
+	nonTransactional := work.ExecutionMode == protocol.ManualNontransactionalOnce
+	count := 1
+	if nonTransactional {
+		count = len(work.Statements)
+	}
+	statements := make([]protocol.Statement, count)
+	for i := range statements {
+		part := work
+		if nonTransactional {
+			part.Statements = []string{work.Statements[i]}
+			// Verify the complete operation only after its last query.
+			if i+1 < count {
+				part.VerificationSQL = nil
+			}
+		}
+		statements[i] = protocol.Statement{
+			SQL: manualWorkSQL(part), Phase: phase, Safety: "manual",
+			Hazards: hazards, Manual: &part, NonTransactional: nonTransactional,
+		}
+	}
+	return statements
 }
 
 // rebuildBatches groups the statements of each phase into execution batches.
@@ -10470,58 +9294,50 @@ func appendStatement(result *protocol.Result, item protocol.Statement) {
 // batch with one such statement can be sent as written. The phase file then
 // has one "-- onwardpg:batch nontransactional" line for each such statement,
 // and an edited phase, which is split only at those lines, stays executable.
-func rebuildBatches(result *protocol.Result) error {
-	orderedPhases := []string{protocol.PhaseExpand, protocol.PhaseContract}
-	byPhase := make(map[string][]protocol.Statement, len(orderedPhases))
+func rebuildBatches(result *protocol.Result, unsorted bool) error {
+	seenContract, needsGrouping := false, false
 	for _, item := range result.Statements {
 		if !protocol.ValidPhase(item.Phase) {
 			return fmt.Errorf("unknown statement phase %q", item.Phase)
 		}
-		byPhase[item.Phase] = append(byPhase[item.Phase], item)
+		if item.Phase == protocol.PhaseContract {
+			seenContract = true
+		} else if seenContract {
+			needsGrouping = true
+		}
 	}
-	result.Statements, result.Batches = nil, nil
-	for _, phase := range orderedPhases {
-		phaseBatch := 0
-		for _, item := range byPhase[phase] {
-			result.Statements = append(result.Statements, item)
-			transactional := !item.NonTransactional
-			if len(result.Batches) > 0 {
-				last := &result.Batches[len(result.Batches)-1]
-				lastIsManual := len(last.Statements) > 0 && last.Statements[len(last.Statements)-1].Manual != nil
-				if transactional && last.Phase == phase && last.Transactional && !lastIsManual && item.Manual == nil && !item.BatchBoundaryBefore {
-					last.Statements = append(last.Statements, item)
-					continue
+	if !unsorted && needsGrouping {
+		ordered := make([]protocol.Statement, 0, len(result.Statements))
+		for _, phase := range []string{protocol.PhaseExpand, protocol.PhaseContract} {
+			for _, item := range result.Statements {
+				if item.Phase == phase {
+					ordered = append(ordered, item)
 				}
 			}
-			phaseBatch++
-			result.Batches = append(result.Batches, protocol.Batch{
-				ID: fmt.Sprintf("batch-%s-%03d", phase, phaseBatch), Phase: phase,
-				Transactional: transactional, Statements: []protocol.Statement{item},
-			})
 		}
+		result.Statements = ordered
 	}
-	return nil
-}
 
-func rebuildUnsortedBatches(result *protocol.Result) error {
-	statements := append([]protocol.Statement(nil), result.Statements...)
-	result.Statements, result.Batches = nil, nil
-	phaseBatches := make(map[string]int)
-	for _, item := range statements {
-		result.Statements = append(result.Statements, item)
-		transactional := !item.NonTransactional
-		if len(result.Batches) > 0 {
-			last := &result.Batches[len(result.Batches)-1]
-			if transactional && last.Transactional && !item.BatchBoundaryBefore {
-				last.Statements = append(last.Statements, item)
-				continue
+	result.Batches = nil
+	counts := make(map[string]int)
+	for remaining := result.Statements; len(remaining) > 0; {
+		first := remaining[0]
+		n := 1
+		if !first.NonTransactional && first.Manual == nil {
+			for n < len(remaining) {
+				next := remaining[n]
+				if next.Phase != first.Phase || next.NonTransactional || next.Manual != nil || next.BatchBoundaryBefore {
+					break
+				}
+				n++
 			}
 		}
-		phaseBatches[item.Phase]++
+		counts[first.Phase]++
 		result.Batches = append(result.Batches, protocol.Batch{
-			ID: fmt.Sprintf("batch-%s-%03d", item.Phase, phaseBatches[item.Phase]), Phase: item.Phase,
-			Transactional: transactional, Statements: []protocol.Statement{item},
+			ID: fmt.Sprintf("batch-%s-%03d", first.Phase, counts[first.Phase]), Phase: first.Phase,
+			Transactional: !first.NonTransactional, Statements: slices.Clone(remaining[:n]),
 		})
+		remaining = remaining[n:]
 	}
 	return nil
 }
@@ -10534,6 +9350,20 @@ func withPhase(statements []protocol.Statement, phase, safety string, hazards ..
 		result[i] = statement
 	}
 	return result
+}
+
+// A quoted identifier or string inside the block can contain the delimiter.
+func plpgsqlBody(body string) string {
+	tag := "$onwardpg"
+	for strings.Contains(body, tag+"$") {
+		tag += "_"
+	}
+	tag += "$"
+	return tag + body + tag + ";"
+}
+
+func raiseMessage(message string) string {
+	return literal(strings.ReplaceAll(message, "%", "%%"))
 }
 
 func quote(identifier string) string          { return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"` }
