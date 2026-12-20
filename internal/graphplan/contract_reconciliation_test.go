@@ -8,6 +8,26 @@ import (
 	"github.com/jokull/onwardpg/pgschema"
 )
 
+func TestUnsupportedPlanDoesNotRetainPartialReconciliations(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	before := pgschema.Column{Table: table.ObjectID(), Name: "age", Type: "text"}
+	after := before
+	after.Type = "integer"
+	required := pgschema.Column{Table: table.ObjectID(), Name: "status", Type: "text", NotNull: true}
+	current := snapshotForTest(t, table, before)
+	desired := snapshotForTest(t, table, after, required)
+	plan := buildForTest(t, current, desired, []protocol.Answer{
+		{Kind: "type_change", Key: after.ObjectID().String(), Value: "split_plan"},
+		{Kind: "reconcile_contract", Key: required.ObjectID().String(), Value: "assert_only"},
+	}, Options{})
+	if plan.Status != protocol.Unsupported || len(plan.Guidance) == 0 || len(plan.Unsupported) == 0 {
+		t.Fatalf("missing split-plan guidance: %#v", plan)
+	}
+	if len(plan.Statements)+len(plan.Batches)+len(plan.ContractGates)+len(plan.Reconciliations)+len(plan.Operations) != 0 {
+		t.Fatalf("unsupported plan retained work: %#v", plan)
+	}
+}
+
 func TestContractReconciliationAssertOnlyCreatesOrderedGates(t *testing.T) {
 	current, desired := checkReconciliationSnapshots(t)
 	pending, err := Build(current, desired, protocol.Answers{}, Options{})

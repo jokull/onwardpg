@@ -27,7 +27,6 @@ type reconciliationDecision struct {
 	Strategy         string
 	Work             *protocol.ManualWork
 	ScopeFingerprint string
-	GateIDs          []string
 }
 
 // reconciliationSpecForChange identifies desired enforcement which can reject
@@ -333,7 +332,14 @@ func inlineBooleanAssertion(gate protocol.ContractGate, transitionID string) pro
 	}
 }
 
-func applyReconciliation(statements []protocol.Statement, decision reconciliationDecision, gates []protocol.ContractGate) []protocol.Statement {
+// Bind each decision once, at the statement that restores enforcement.
+// Decisions left in the map after rendering block the plan.
+func (d decisions) reconcile(plan *protocol.Result, id pgschema.ID, statements []protocol.Statement) []protocol.Statement {
+	decision, ok := d.reconciliation[id]
+	if !ok {
+		return statements
+	}
+	gates, receipt := buildReconciliationGates(decision)
 	if len(gates) == 0 {
 		return statements
 	}
@@ -362,6 +368,9 @@ func applyReconciliation(statements []protocol.Statement, decision reconciliatio
 	if insertion == -1 {
 		return statements
 	}
+	delete(d.reconciliation, id)
+	plan.ContractGates = append(plan.ContractGates, gates...)
+	plan.Reconciliations = append(plan.Reconciliations, receipt)
 	inserted := make([]protocol.Statement, 0, 1+len(gates))
 	var externalGateIDs []string
 	for _, gate := range gates {
@@ -393,7 +402,7 @@ func applyReconciliation(statements []protocol.Statement, decision reconciliatio
 		result[index].TransitionID = decision.Spec.TransitionID
 		result[index].RequiresGates = unionStrings(result[index].RequiresGates, externalGateIDs)
 		if index >= insertion+len(inserted) {
-			result[index].RequiresGates = unionStrings(result[index].RequiresGates, decision.GateIDs)
+			result[index].RequiresGates = unionStrings(result[index].RequiresGates, receipt.GateIDs)
 		}
 	}
 	return result

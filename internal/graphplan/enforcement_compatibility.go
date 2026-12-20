@@ -160,11 +160,8 @@ func hasExternalDependentExcept(snapshot *pgschema.Snapshot, dependency pgschema
 	if snapshot == nil {
 		return true
 	}
-	for _, id := range snapshot.IDs() {
-		if id == allowed || id == dependency {
-			continue
-		}
-		if containsID(snapshot.Dependencies(id), dependency) {
+	for _, id := range snapshot.Dependents(dependency) {
+		if id != allowed && id != dependency {
 			return true
 		}
 	}
