@@ -266,24 +266,46 @@ func FuzzBatchesContainEveryObjectExactlyOnce(f *testing.F) {
 				t.Fatal(err)
 			}
 		}
-		pairs := [][2]int{{0, 1}, {1, 0}, {1, 2}, {2, 1}, {0, 2}, {2, 0}}
+		var path [3][3]bool
+		pairs := [][2]int{{0, 1}, {1, 0}, {1, 2}, {2, 1}, {0, 2}, {2, 0}, {0, 0}, {2, 2}}
 		for bit, pair := range pairs {
 			if edges&(1<<bit) == 0 {
 				continue
 			}
+			path[pair[0]][pair[1]] = true
 			if err := snapshot.AddDependency(objects[pair[0]].ObjectID(), objects[pair[1]].ObjectID()); err != nil {
 				t.Fatal(err)
 			}
 		}
-		seen := make(map[ID]int)
-		for _, batch := range snapshot.Batches() {
-			for _, object := range batch.Objects {
-				seen[object.ObjectID()]++
+		// Independently derive reachability for this small graph.
+		for k := range objects {
+			for i := range objects {
+				for j := range objects {
+					path[i][j] = path[i][j] || path[i][k] && path[k][j]
+				}
 			}
 		}
-		for _, object := range objects {
-			if seen[object.ObjectID()] != 1 {
-				t.Fatalf("object %s appeared %d times for edges %08b", object.ObjectID(), seen[object.ObjectID()], edges)
+		position := make(map[ID]int)
+		batches := snapshot.Batches()
+		for index, batch := range batches {
+			for _, object := range batch.Objects {
+				if _, duplicate := position[object.ObjectID()]; duplicate {
+					t.Fatalf("%s appears twice", object.ObjectID())
+				}
+				position[object.ObjectID()] = index
+			}
+		}
+		for i, object := range objects {
+			at, found := position[object.ObjectID()]
+			if !found || batches[at].Cyclic != path[i][i] {
+				t.Fatalf("missing object or wrong cycle flag for %s: %v", object.ObjectID(), batches)
+			}
+			for j, other := range objects {
+				there := position[other.ObjectID()]
+				sameComponent := i == j || path[i][j] && path[j][i]
+				if (at == there) != sameComponent || path[i][j] && at < there {
+					t.Fatalf("invalid component order for edges %08b: %v", edges, batches)
+				}
 			}
 		}
 	})
