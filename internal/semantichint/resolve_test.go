@@ -21,6 +21,26 @@ func TestResolveConsumesSemanticDropAcrossPlannerStages(t *testing.T) {
 	}
 }
 
+func TestResolveAcceptsTheSuggestedRangeDrop(t *testing.T) {
+	current, desired := pgschema.New(), pgschema.New()
+	if err := current.Add(pgschema.Range{Schema: "app", Name: "prices", Subtype: "numeric"}); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := Resolve(current, desired, nil, graphplan.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decisions, err := Decisions(pending.Result.Questions, current, desired)
+	if err != nil || len(decisions) != 1 || len(decisions[0].Choices) != 1 {
+		t.Fatalf("range decisions = %#v, %v", decisions, err)
+	}
+	hint := decisions[0].Choices[0].Hint
+	resolved, err := Resolve(current, desired, []protocol.Hint{hint}, graphplan.Options{})
+	if err != nil || resolved.Result.Status != protocol.Planned || !strings.Contains(joinResolutionSQL(resolved), `DROP TYPE "app"."prices"`) {
+		t.Fatalf("range drop using %#v = %#v, %v", hint, resolved.Result, err)
+	}
+}
+
 func TestResolveRejectsUnconsumedIntent(t *testing.T) {
 	current, desired, _ := renameFixture(t)
 	_, err := Resolve(current, desired, []protocol.Hint{{

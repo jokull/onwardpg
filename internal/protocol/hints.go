@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -67,7 +68,7 @@ func (h Hint) Validate() error {
 		if err := validateIdentifier(h.Object, h.To, "to"); err != nil {
 			return err
 		}
-		if sameStrings(h.From, h.To) {
+		if slices.Equal(h.From, h.To) {
 			return fmt.Errorf("identity hint from and to must differ")
 		}
 		return h.reject("name", h.Name, "action", h.Action, "strategy", h.Strategy)
@@ -81,7 +82,7 @@ func (h Hint) Validate() error {
 		if err := validateIdentifier(h.Object, h.To, "to"); err != nil {
 			return err
 		}
-		if sameStrings(h.From, h.To) {
+		if slices.Equal(h.From, h.To) {
 			return fmt.Errorf("rename hint from and to must differ")
 		}
 		return h.reject("name", h.Name, "action", h.Action, "strategy", h.Strategy)
@@ -214,21 +215,23 @@ func DecodeHints(data []byte) ([]Hint, error) {
 }
 
 func ValidateHints(hints []Hint) error {
-	seen := make(map[string]bool, len(hints))
+	_, err := indexHints(hints)
+	return err
+}
+
+func indexHints(hints []Hint) (map[string]int, error) {
+	index := make(map[string]int, len(hints))
 	for i, hint := range hints {
-		if err := hint.Validate(); err != nil {
-			return fmt.Errorf("hint %d: %w", i+1, err)
-		}
 		key, err := hint.CanonicalKey()
 		if err != nil {
-			return fmt.Errorf("hint %d: %w", i+1, err)
+			return nil, fmt.Errorf("hint %d: %w", i+1, err)
 		}
-		if seen[key] {
-			return fmt.Errorf("hint %d duplicates an earlier hint", i+1)
+		if _, exists := index[key]; exists {
+			return nil, fmt.Errorf("hint %d duplicates an earlier hint", i+1)
 		}
-		seen[key] = true
+		index[key] = i
 	}
-	return nil
+	return index, nil
 }
 
 func (h Hint) CanonicalKey() (string, error) {
@@ -243,15 +246,14 @@ func (h Hint) CanonicalKey() (string, error) {
 }
 
 func CanonicalHints(hints []Hint) ([]Hint, error) {
-	if err := ValidateHints(hints); err != nil {
+	index, err := indexHints(hints)
+	if err != nil || len(hints) == 0 {
 		return nil, err
 	}
-	result := append([]Hint(nil), hints...)
-	sort.Slice(result, func(i, j int) bool {
-		left, _ := result[i].CanonicalKey()
-		right, _ := result[j].CanonicalKey()
-		return left < right
-	})
+	result := make([]Hint, 0, len(hints))
+	for _, key := range slices.Sorted(maps.Keys(index)) {
+		result = append(result, hints[index[key]])
+	}
 	return result, nil
 }
 
@@ -367,23 +369,11 @@ func identifierParts(kind string) int {
 	switch kind {
 	case "schema":
 		return 1
-	case "extension", "enum", "domain", "composite", "sequence", "table", "view", "materialized_view", "row_security", "foreign_table":
+	case "extension", "enum", "domain", "composite", "range", "sequence", "table", "view", "materialized_view", "row_security", "foreign_table":
 		return 2
 	case "column", "constraint", "index", "routine", "trigger", "policy", "table_privilege":
 		return 3
 	default:
 		return 0
 	}
-}
-
-func sameStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
 }
