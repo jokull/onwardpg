@@ -3,6 +3,36 @@
 All notable changes to onwardpg are documented here. Published versions follow
 Semantic Versioning; preview tags use the form `vX.Y.Z-preview.N`.
 
+## v0.1.0-preview.18 — 2026-12-20
+
+### Fixed
+
+- PostgreSQL 15.20, 16.16, 17.12 and 18.7 could make ordinary columns appear
+  unsupported. Inspection now ignores PostgreSQL's internal `pg_attver` option
+  and still reports user-set column options.
+- A single approval can no longer authorize two objects whose quoted names
+  produce the same decision key. Two renames cannot claim the same target.
+  The planner rejects unused identity assertions and accepts its own range
+  drop hints.
+- Restacking preserves valid external backfill attestations. Nontransactional
+  manual SQL gets one batch per entry, with verification after the last.
+- Schema-qualified renames keep backfills, assertions and gates on the same
+  schema. The planner blocks procedural bodies that still reference the source.
+  Quoted parentheses in defaults and qualified type names survive planning.
+- Constraint comments no longer ask for data cleanup. Coordinated key changes
+  retain separate gates. Words inside a CHECK literal cannot stand in for a
+  `NOT VALID` clause. Blocked plans carry no executable work.
+- A materialized view rebuild with cyclic dependents now stops with a blocker
+  instead of looping.
+
+### Performance
+
+- The planner indexes each snapshot's columns, decision keys and dependents
+  and schedules ready objects once. On an M1 Pro, adding a nullable column to
+  each of 1,000 tables took 46 ms, down from 1.29 s. Generating 1,000 required
+  column questions took 43 ms, down from 9.03 s. These medians exclude database
+  work. See `docs/performance.md` for the benchmark.
+
 ## v0.1.0-preview.17 — 2026-11-06
 
 ### Fixed

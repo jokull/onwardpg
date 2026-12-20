@@ -116,9 +116,12 @@ Pushing a SemVer-shaped `v*` tag triggers
 [the release workflow](../.github/workflows/release.yml). It requires the full CI workflow, including native and differential tests and
 compiled-CLI release acceptance on PostgreSQL 15–18, then builds deterministic archives and a tap Formula, verifies checksums and
 embedded version metadata, records provenance attestations, then creates the
-GitHub release from its reviewed changelog section. Preview tags remain prereleases. The generated `onwardpg.rb` is published to
-[`jokull/homebrew-tap`](https://github.com/jokull/homebrew-tap) after the
-release assets exist. Release application or database deployment is not part
+GitHub release from its reviewed changelog section. Preview tags remain prereleases.
+
+After publication, verify the release checksums and provenance, then copy the
+published `onwardpg.rb` asset to the root of
+[`jokull/homebrew-tap`](https://github.com/jokull/homebrew-tap). The tap
+update is a separate commit. Release application or database deployment is not part
 of this workflow.
 
 The source and release artifacts are available under the [MIT

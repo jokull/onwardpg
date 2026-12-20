@@ -189,8 +189,12 @@ executor can send the SQL of one batch as one query. A `plan.json` from
 preview.7 or earlier can hold several statements in one non-transactional
 batch; send each of those statements as its own query.
 
-Manual execution modes are `transactional_once`, `nontransactional_once`,
-`operator_batched`, and `external_attestation`. An operator-batched operation
+For `nontransactional_once`, supply one SQL command per `statements` entry.
+Each entry runs in a separate batch. The verification queries run after the
+last entry. Use `transactional_once` for a single transaction.
+
+Column rename backfills also accept `operator_batched` and
+`external_attestation`. An operator-batched operation
 contains a bounded batch template, progress key, idempotency notes, and exact
 completion query in `operations/<id>.json`; it is never smuggled into a phase
 batch. External attestation contains evidence categories and no invented SQL.

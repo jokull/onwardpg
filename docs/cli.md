@@ -350,6 +350,12 @@ Planner options include:
 | --ignore SELECTOR | Narrow validated catalog exclusion; repeatable |
 | --output text\|json | Render copyable decisions/phased SQL or the JSON protocol |
 
+`--schema-qualifier tenant` redirects a single schema's SQL, including backfills
+and verification queries, to the existing `tenant` schema. An empty value
+uses unqualified names. The planner rejects schema DDL, changes spanning
+multiple schemas and procedural bodies that still name the source schema.
+Review any dynamic SQL separately.
+
 Repeatable `--ignore` flags are strict for that invocation: an unused selector
 is an error. Long-lived provider exclusions belong in the target-level `ignore.schema`
 list in `.onwardpg.toml`; those may be dormant in one H → W comparison because
@@ -395,8 +401,9 @@ participating-object scope matches are carried across that change.
 `--hint` is repeatable and accepts one strict semantic JSON object.
 `--hints-file` accepts an array of the same objects. Current kinds are identity,
 rename, rename_backfill, drop, type_change, rollout, confirm, and manual_sql.
-`rename_backfill` chooses manual SQL, an explicitly hazardous single
-transaction, or a split plan after column identity is confirmed. `identity` is a
+`rename_backfill` selects one of the offered strategies after column identity
+is confirmed. These can include manual SQL, a single unbounded transaction,
+a direct rename that breaks old callers, or a split plan. `identity` is a
 table-only upstream assertion: it lets an agent state that two observed table
 names are the same relation before normal rename candidacy. It never guesses a
 transition; an unautomatable asserted identity becomes an editable compatibility
@@ -410,8 +417,8 @@ with a phase-local TODO. Replace the named pocket and run verify. An agent may
 instead supply `transactional_once` or `nontransactional_once` work directly.
 Column rename backfills also accept `operator_batched` and
 `external_attestation`. Both produce receipts under `operations/` and run
-outside the phase batches. An
-incomplete bundle exits 2 and cannot become immutable base history.
+outside the phase batches. An incomplete bundle exits 2 and cannot become
+immutable base history.
 
 A valid selected bundle remains replaceable because the bundle ID is explicit,
 including after local application or verification. Receipted agent edits are

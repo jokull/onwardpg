@@ -5,31 +5,34 @@ schemas must remain comfortable in an agent loop.
 
 ## Planner benchmark
 
-The repository benchmark constructs two typed graphs with 100 or 1,000 tables,
-five unchanged columns per table, and one desired additive column per table. It
-measures graph diff, dependency ordering, statement planning, batching, and
-fingerprinting:
+The benchmark builds two graphs with five unchanged columns per table. The
+desired graph adds one column per table. A nullable column produces a statement.
+A required column with no default produces a question and a fingerprint of the
+objects that decision covers.
 
 ```sh
 go test ./internal/graphplan \
   -run '^$' \
-  -bench BenchmarkBuildLargeAdditiveSchema \
-  -benchmem \
-  -count=3
+  -bench 'BenchmarkBuild(LargeAdditiveSchema|RequiredColumns)' \
+  -benchmem -benchtime=1x -count=7
 ```
 
-Observed on an Apple M1 Pro with Go 1.26:
+I ran the same benchmark against preview.17 and the preview.18 changes on an
+Apple M1 Pro with Go 1.26.10. Each result is the median of seven single plans
+with fresh graphs. I alternated the order of the two binaries and used the
+same benchmark file in both checkouts. MB means one million bytes.
 
-| Shape | Time per plan | Allocated per plan | Allocations |
-| --- | ---: | ---: | ---: |
-| 100 tables | 7.2–7.5 ms | 4.6 MB | about 16,900 |
-| 1,000 tables | 242–252 ms | 46–49 MB | about 165,650 |
+| Added column | Tables | Time, preview.17 | Time, preview.18 | MB allocated, preview.17 | MB allocated, preview.18 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nullable | 100 | 20.5 ms | 5.8 ms | 12.8 | 4.2 |
+| Nullable | 1,000 | 1,289 ms | 45.8 ms | 318.5 | 42.4 |
+| Required | 100 | 93.3 ms | 4.4 ms | 77.5 | 4.3 |
+| Required | 1,000 | 9,027 ms | 42.6 ms | 7,017.2 | 44.1 |
 
-The preview performance envelope for this workload is under one second and
-under 100 MB allocated for 1,000 tables on comparable developer hardware.
-These are planner numbers, not end-to-end latency: starting disposable
-databases, executing DDL, and reading PostgreSQL catalogs usually dominate
-`init`, `draft`, and `verify` wall time.
+Both 1,000-table cases cover 13,002 objects across the two graphs. The target
+on comparable hardware is under one second and under 100 MB per plan.
+The timer starts after building the graphs. Running the schema exporter,
+creating databases, replaying DDL and reading catalogs add to CLI wall time.
 
 ## End-to-end stage timings
 
@@ -101,8 +104,14 @@ stale.
 
 The initial benchmark exposed repeated `ID.String()` allocation inside graph
 sort comparators. Structural typed-ID ordering reduced the 1,000-table case
-from roughly 3.2 seconds and 3.8 GB allocated to the figures above without
-changing deterministic graph order.
+from roughly 3.2 seconds and 3.8 GB allocated to about 250 ms and 49 MB at
+the time. By preview.17 the same shape took 1.29 seconds.
+
+Preview.18 looks up each table's columns in a contiguous range of the sorted
+graph. It indexes dependents and decision keys once per snapshot and schedules
+ready components with a priority queue. The required-column case used to walk
+the graph for each question. Its 1,000-table plan went from 104 million
+allocations to about 119,000.
 
 A later end-to-end profile of the schema in the table above found two more
 quadratic paths. The column inspector searched every snapshot object once for
@@ -127,7 +136,7 @@ seconds), `verify` from 20–24 to 15, `verify --check` from 27–31 to 16–22,
 `init` from 24 to 17–18. See
 [the schema export and the checkout](safety-model.md#the-schema-export-and-the-checkout).
 
-CI compiles and executes one iteration of the 1,000-table benchmark. Timing is
+CI runs one iteration of each 1,000-table benchmark. Timing is
 reported but not used as a hard shared-runner gate. Any material regression
 must be investigated on stable hardware before release.
 
