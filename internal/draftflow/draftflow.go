@@ -933,45 +933,24 @@ func buildPlan(current, desired *pgschema.Snapshot, input Input, selected *histo
 		return buildWithSemanticHints(current, desired, plan, rebind, receipt, questions, previousHints, input.Hints, input.PlannerOptions)
 	}
 
+	plannerOptions := input.PlannerOptions
 	var previousHints []protocol.Hint
+	var data []byte
+	var hasAnswers bool
 	if selected != nil {
 		var err error
 		previousHints, err = bundle.SemanticHints(selected.Artifact)
 		if err != nil {
 			return protocol.Result{}, nil, nil, nil, nil, err
 		}
-	}
-	if selected == nil {
-		plan, err := graphplan.Build(current, desired, protocol.Answers{}, input.PlannerOptions)
-		if err != nil {
+		if _, err := semantichint.ApplyIdentityHints(current, desired, previousHints, &plannerOptions); err != nil {
 			return protocol.Result{}, nil, nil, nil, nil, err
 		}
-		questions := append([]protocol.Question(nil), plan.Questions...)
-		if selected != nil {
-			previousQuestions, err := bundle.DecisionQuestions(selected.Artifact)
-			if err != nil {
-				return protocol.Result{}, nil, nil, nil, nil, err
-			}
-			for _, question := range previousQuestions {
-				if question.CurrentFingerprint == plan.CurrentFingerprint && question.DesiredFingerprint == plan.DesiredFingerprint {
-					questions = mergeQuestions(questions, []protocol.Question{question})
-				}
-			}
-		}
-		return plan, nil, nil, questions, receiptHints(previousHints, questions, nil, current, desired), nil
+		data, hasAnswers = selected.Artifact.Files["answers.json"]
 	}
-	plannerOptions := input.PlannerOptions
-	if _, err := semantichint.ApplyIdentityHints(current, desired, previousHints, &plannerOptions); err != nil {
-		return protocol.Result{}, nil, nil, nil, nil, err
-	}
-
-	data, hasAnswers := selected.Artifact.Files["answers.json"]
 	if !hasAnswers {
 		plan, err := graphplan.Build(current, desired, protocol.Answers{}, plannerOptions)
-		if err != nil {
-			return protocol.Result{}, nil, nil, nil, nil, err
-		}
-		return plan, nil, nil, plan.Questions, nil, nil
+		return plan, nil, nil, plan.Questions, nil, err
 	}
 	var previous protocol.Answers
 	if err := json.Unmarshal(data, &previous); err != nil {
@@ -1036,42 +1015,13 @@ func buildWithSemanticHints(current, desired *pgschema.Snapshot, plan protocol.R
 		answers = *receipt
 		answers.Answers = append([]protocol.Answer(nil), receipt.Answers...)
 	}
-	for iteration := 0; iteration <= len(allHints)*2+1; iteration++ {
-		if plan.Status != protocol.NeedsInput {
-			if err := rejectUnusedSuppliedHints(allHints, used, len(previous), current, desired); err != nil {
-				return protocol.Result{}, nil, nil, nil, nil, err
-			}
-			refreshRebindAfterHints(rebind, answers, plan)
-			return plan, rebind, answersReceipt(answers), questions, usedHints(allHints, used), nil
-		}
-		matched, err := semantichint.MatchQuestions(plan.Questions, allHints, current, desired)
-		if err != nil {
-			return protocol.Result{}, nil, nil, nil, nil, err
-		}
-		if len(matched.Answers) == 0 {
-			var unused []protocol.Hint
-			for index := len(previous); index < len(allHints); index++ {
-				if !used[index] {
-					unused = append(unused, allHints[index])
-				}
-			}
-			if _, err := semantichint.DeferredHints(current, desired, unused, options); err != nil {
-				return protocol.Result{}, nil, nil, nil, nil, err
-			}
-			refreshRebindAfterHints(rebind, answers, plan)
-			return plan, rebind, answersReceipt(answers), questions, usedHints(allHints, used), nil
-		}
-		for index := range matched.Used {
-			used[index] = true
-		}
-		answers.Answers = append(answers.Answers, matched.Answers...)
-		plan, err = graphplan.Build(current, desired, answers, options)
-		if err != nil {
-			return protocol.Result{}, nil, nil, nil, nil, err
-		}
-		questions = mergeQuestions(questions, plan.Questions)
+	resolution := semantichint.Resolution{Result: plan, Answers: answers, Questions: questions}
+	resolved, err := resolution.Continue(current, desired, allHints, used, options)
+	if err != nil {
+		return protocol.Result{}, nil, nil, nil, nil, err
 	}
-	return protocol.Result{}, nil, nil, nil, nil, fmt.Errorf("semantic hint planning did not converge")
+	refreshRebindAfterHints(rebind, resolved.Answers, resolved.Result)
+	return resolved.Result, rebind, answersReceipt(resolved.Answers), resolved.Questions, resolved.Hints, nil
 }
 
 // unsupportedFinding turns one planner blocker into a finding. The code is
@@ -1148,33 +1098,6 @@ func refreshRebindAfterHints(report *protocol.RebindReport, answers protocol.Ans
 	})
 }
 
-func rejectUnusedSuppliedHints(hints []protocol.Hint, used map[int]bool, suppliedAt int, current, desired *pgschema.Snapshot) error {
-	var unused []string
-	for index := suppliedAt; index < len(hints); index++ {
-		if used[index] || semantichint.Unneeded(hints[index], current, desired) {
-			continue
-		}
-		key, _ := hints[index].CanonicalKey()
-		unused = append(unused, key)
-	}
-	if len(unused) == 0 {
-		return nil
-	}
-	sort.Strings(unused)
-	return fmt.Errorf("unused semantic hints: %s", strings.Join(unused, ", "))
-}
-
-func usedHints(hints []protocol.Hint, used map[int]bool) []protocol.Hint {
-	result := make([]protocol.Hint, 0, len(used))
-	for index, hint := range hints {
-		if used[index] {
-			result = append(result, hint)
-		}
-	}
-	result, _ = protocol.CanonicalHints(result)
-	return result
-}
-
 func receiptHints(hints []protocol.Hint, questions []protocol.Question, receipt *protocol.Answers, current, desired *pgschema.Snapshot) []protocol.Hint {
 	if len(hints) == 0 || receipt == nil {
 		return nil
@@ -1224,7 +1147,7 @@ func buildWithReboundAnswers(current, desired *pgschema.Snapshot, previous proto
 		}
 		carried.CurrentFingerprint = plan.CurrentFingerprint
 		carried.DesiredFingerprint = plan.DesiredFingerprint
-		questions = mergeQuestions(questions, plan.Questions)
+		questions = protocol.MergeQuestions(questions, plan.Questions)
 		if plan.Status != protocol.NeedsInput {
 			finalizeRebind(&report, carried, remaining, nil, true)
 			report.Questions = questions
@@ -1298,25 +1221,6 @@ func sortedAnswerIDs(answers map[string]protocol.Answer) []string {
 	}
 	sort.Strings(ids)
 	return ids
-}
-
-func mergeQuestions(first, second []protocol.Question) []protocol.Question {
-	result := append([]protocol.Question(nil), first...)
-	seen := make(map[string]bool, len(result))
-	for _, question := range result {
-		seen[question.Kind+":"+question.Key] = true
-	}
-	for _, question := range second {
-		id := question.Kind + ":" + question.Key
-		if !seen[id] {
-			result = append(result, question)
-			seen[id] = true
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Kind+":"+result[i].Key < result[j].Kind+":"+result[j].Key
-	})
-	return result
 }
 
 // ExistingArtifact reports whether a selected bundle currently exists. It is

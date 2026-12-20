@@ -176,6 +176,21 @@ func TestResolveDefersValidHintBehindEarlierQuestionWithoutReceiptingIt(t *testi
 	}
 }
 
+func TestResolveCannotDeferBackfillAfterRejectingRename(t *testing.T) {
+	current, desired, _ := renameFixture(t)
+	if err := current.Add(pgschema.Table{Schema: "public", Name: "obsolete"}); err != nil {
+		t.Fatal(err)
+	}
+	hints := []protocol.Hint{
+		{Kind: "drop", Object: "column", Name: []string{"public", "users", "name"}},
+		{Kind: "rename_backfill", Name: []string{"public", "users", "name"}, Strategy: "single_transaction"},
+	}
+	resolution, err := Resolve(current, desired, hints, graphplan.Options{})
+	if err == nil || !strings.Contains(err.Error(), "unused semantic hints") {
+		t.Fatalf("backfill after explicit drop: deferred %v, err %v", resolution.Deferred, err)
+	}
+}
+
 func TestResolveIdentityHintReachesTableCandidacyAndProducesManualBridge(t *testing.T) {
 	current, desired := pgschema.New(), pgschema.New()
 	from := pgschema.Table{Schema: "app", Name: "accounts"}

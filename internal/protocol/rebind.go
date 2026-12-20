@@ -117,3 +117,23 @@ func answerValidForQuestion(answer Answer, question Question) bool {
 	}
 	return answer.Manual == nil && question.accepts(answer.Value)
 }
+
+// MergeQuestions keeps the first receipt for each decision across planning stages.
+func MergeQuestions(first, second []Question) []Question {
+	result := append([]Question(nil), first...)
+	seen := make(map[string]bool, len(result))
+	for _, question := range result {
+		seen[question.Kind+":"+question.Key] = true
+	}
+	for _, question := range second {
+		id := question.Kind + ":" + question.Key
+		if !seen[id] {
+			result = append(result, question)
+			seen[id] = true
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Kind+":"+result[i].Key < result[j].Kind+":"+result[j].Key
+	})
+	return result
+}

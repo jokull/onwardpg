@@ -3,6 +3,7 @@ package semantichint
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -38,51 +39,55 @@ func Resolve(current, desired *pgschema.Snapshot, hints []protocol.Hint, options
 	resolution := Resolution{Result: result, Answers: protocol.Answers{
 		CurrentFingerprint: result.CurrentFingerprint, DesiredFingerprint: result.DesiredFingerprint,
 	}}
-	used := identityUsed
-	for iteration := 0; iteration <= len(hints)*2+1; iteration++ {
-		resolution.Questions = mergeQuestions(resolution.Questions, resolution.Result.Questions)
-		if resolution.Result.Status != protocol.NeedsInput {
-			if err := rejectUnused(hints, used, current, desired, options); err != nil {
-				return Resolution{}, err
-			}
-			resolution.Hints = usedHints(hints, used)
-			resolution.Answers = resolution.Answers.Canonical()
-			return resolution, nil
+	return resolution.Continue(current, desired, hints, identityUsed, options)
+}
+
+// Continue resolves hints from a fresh plan or one with answers carried
+// across a restack. Only explore later choices consistent with those answers.
+func (r Resolution) Continue(current, desired *pgschema.Snapshot, hints []protocol.Hint, used map[int]bool, options graphplan.Options) (Resolution, error) {
+	for iteration := 0; r.Result.Status == protocol.NeedsInput; iteration++ {
+		if iteration > len(hints)*2+1 {
+			return Resolution{}, fmt.Errorf("semantic hint planning did not converge")
 		}
-		matched, err := MatchQuestions(resolution.Result.Questions, hints, current, desired)
+		r.Questions = protocol.MergeQuestions(r.Questions, r.Result.Questions)
+		matched, err := MatchQuestions(r.Result.Questions, hints, current, desired)
 		if err != nil {
 			return Resolution{}, err
 		}
 		if len(matched.Answers) == 0 {
-			deferred, err := classifyDeferredHints(current, desired, hints, used, options)
+			r.Deferred, err = classifyDeferredHints(current, desired, hints, used, r.Answers, options)
 			if err != nil {
 				return Resolution{}, err
 			}
-			resolution.Hints = usedHints(hints, used)
-			resolution.Answers = resolution.Answers.Canonical()
-			resolution.Deferred = deferred
-			return resolution, nil
+			break
 		}
 		for index := range matched.Used {
 			used[index] = true
 		}
-		resolution.Answers.Answers = append(resolution.Answers.Answers, matched.Answers...)
-		resolution.Result, err = graphplan.Build(current, desired, resolution.Answers, options)
+		r.Answers.Answers = append(r.Answers.Answers, matched.Answers...)
+		r.Result, err = graphplan.Build(current, desired, r.Answers, options)
 		if err != nil {
 			return Resolution{}, err
 		}
 	}
-	return Resolution{}, fmt.Errorf("semantic hint planning did not converge")
+	if r.Result.Status != protocol.NeedsInput {
+		if err := rejectUnused(hints, used, current, desired, options); err != nil {
+			return Resolution{}, err
+		}
+	}
+	r.Hints = usedHints(hints, used)
+	r.Answers = r.Answers.Canonical()
+	return r, nil
 }
 
-func classifyDeferredHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, used map[int]bool, options graphplan.Options) ([]protocol.Hint, error) {
+func classifyDeferredHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, used map[int]bool, answers protocol.Answers, options graphplan.Options) ([]protocol.Hint, error) {
 	var deferred []protocol.Hint
 	var impossible []string
 	for index, hint := range hints {
 		if used[index] {
 			continue
 		}
-		reachable, err := hintReachable(current, desired, hint, options)
+		reachable, err := hintReachable(current, desired, hint, answers, options)
 		if err != nil {
 			return nil, err
 		}
@@ -106,23 +111,11 @@ func classifyDeferredHints(current, desired *pgschema.Snapshot, hints []protocol
 	return deferred, nil
 }
 
-// DeferredHints validates that each supplied hint can be reached after one or
-// more currently unanswered dependency-ordered questions. It never consumes or
-// receipts those hints.
-func DeferredHints(current, desired *pgschema.Snapshot, hints []protocol.Hint, options graphplan.Options) ([]protocol.Hint, error) {
-	return classifyDeferredHints(current, desired, hints, map[int]bool{}, options)
-}
-
 // hintReachable explores dependency-ordered public choices without accepting
 // any of them. It is used only to distinguish a valid later hint from an
 // impossible one; deferred hints are not added to the answer receipt.
-func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, options graphplan.Options) (bool, error) {
-	type state struct{ answers protocol.Answers }
-	initial, err := graphplan.Build(current, desired, protocol.Answers{}, options)
-	if err != nil {
-		return false, err
-	}
-	queue := []state{{answers: protocol.Answers{CurrentFingerprint: initial.CurrentFingerprint, DesiredFingerprint: initial.DesiredFingerprint}}}
+func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, answers protocol.Answers, options graphplan.Options) (bool, error) {
+	queue := []protocol.Answers{answers}
 	seen := make(map[string]bool)
 	for len(queue) > 0 {
 		if len(seen) > 1024 {
@@ -130,13 +123,13 @@ func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, op
 		}
 		currentState := queue[0]
 		queue = queue[1:]
-		keyBytes, _ := json.Marshal(currentState.answers.Answers)
+		keyBytes, _ := json.Marshal(currentState.Canonical().Answers)
 		key := string(keyBytes)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		plan, err := graphplan.Build(current, desired, currentState.answers, options)
+		plan, err := graphplan.Build(current, desired, currentState, options)
 		if err != nil {
 			return false, err
 		}
@@ -155,14 +148,11 @@ func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, op
 			if err != nil {
 				return false, err
 			}
-			for _, choice := range choices {
-				answer, err := MatchQuestions([]protocol.Question{question}, []protocol.Hint{choice.Hint}, current, desired)
-				if err != nil || len(answer.Answers) != 1 {
-					continue
-				}
-				next := currentState.answers
-				next.Answers = append(append([]protocol.Answer(nil), currentState.answers.Answers...), answer.Answers[0])
-				queue = append(queue, state{answers: next})
+			for i, choice := range choices {
+				next := currentState
+				answer := answerForChoice(question, question.Choices[i], choice.Hint)
+				next.Answers = append(slices.Clone(currentState.Answers), answer)
+				queue = append(queue, next)
 			}
 		}
 	}
@@ -261,24 +251,5 @@ func usedHints(hints []protocol.Hint, used map[int]bool) []protocol.Hint {
 		}
 	}
 	result, _ = protocol.CanonicalHints(result)
-	return result
-}
-
-func mergeQuestions(first, second []protocol.Question) []protocol.Question {
-	result := append([]protocol.Question(nil), first...)
-	seen := make(map[string]bool, len(result))
-	for _, question := range result {
-		seen[question.Kind+":"+question.Key] = true
-	}
-	for _, question := range second {
-		id := question.Kind + ":" + question.Key
-		if !seen[id] {
-			result = append(result, question)
-			seen[id] = true
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Kind+":"+result[i].Key < result[j].Kind+":"+result[j].Key
-	})
 	return result
 }
