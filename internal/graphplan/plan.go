@@ -228,20 +228,27 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if len(changes) != beforeDefaultNormalization {
 		return unsupportedResult(result, resolver, []string{"default_equivalence_not_fingerprintable"})
 	}
-	changes, constraintRenames, constraintRenameQuestions, err := resolveConstraintRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
-	if err != nil {
-		return protocol.Result{}, err
-	}
-	if len(constraintRenameQuestions) > 0 {
+	needsInput := func(questions []protocol.Question) (protocol.Result, error) {
 		if err := resolver.ValidateAllUsed(); err != nil {
 			return protocol.Result{}, err
 		}
-		result.Status, result.Questions = protocol.NeedsInput, constraintRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
+		result.Status, result.Questions = protocol.NeedsInput, questions
+		scopeQuestions(questions, current, desired)
 		return result, nil
 	}
+	renames := &renameResolver{
+		answers: resolver, currentFingerprint: currentFingerprint, desiredFingerprint: desiredFingerprint,
+		preserveSurplus: options.PreserveSurplus,
+	}
+	changes, constraintRenames, err := resolveConstraintRenames(changes, current, desired, renames)
+	if err != nil {
+		return protocol.Result{}, err
+	}
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
+	}
 	changes = correlateCrossNameCheckChanges(changes, current, desired)
-	changes, tableRenames, tableRenameQuestions, tableRenameUnsupported, tableRenameAnalysis, err := resolveTableRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint, options.PreserveSurplus, options.IdentityHints)
+	changes, tableRenames, tableRenameUnsupported, tableRenameAnalysis, err := resolveTableRenames(changes, current, desired, renames, options.IdentityHints)
 	if err != nil {
 		return protocol.Result{}, err
 	}
@@ -249,87 +256,52 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	if len(tableRenameUnsupported) > 0 {
 		return unsupportedResult(result, resolver, tableRenameUnsupported)
 	}
-	if len(tableRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, tableRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, viewRenames, viewRenameQuestions, err := resolveViewRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
+	changes, viewRenames, err := resolveViewRenames(changes, current, desired, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(viewRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, viewRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, routineRenames, routineRenameQuestions, err := resolveRoutineRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
+	changes, routineRenames, err := resolveRoutineRenames(changes, current, desired, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(routineRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, routineRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, triggerRenames, triggerRenameQuestions, err := resolveTriggerRenames(changes, resolver, currentFingerprint, desiredFingerprint)
+	changes, triggerRenames, err := resolveTriggerRenames(changes, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(triggerRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, triggerRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, enumRenames, enumRenameQuestions, err := resolveEnumRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint)
+	changes, enumRenames, err := resolveEnumRenames(changes, current, desired, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(enumRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, enumRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
 	changes, extensionMoves := resolveExtensionMoves(changes)
-	changes, columnRenames, columnRenameQuestions, err := resolveColumnRenames(changes, current, desired, resolver, currentFingerprint, desiredFingerprint, options.DirectColumnRenames, options.PreserveSurplus, options.IdentityHints)
+	changes, columnRenames, err := resolveColumnRenames(changes, current, desired, renames, options.DirectColumnRenames, options.IdentityHints)
 	if err != nil {
 		return protocol.Result{}, err
 	}
 	result.Analysis = withoutConfirmedRenameAnalysis(result.Analysis, columnRenames)
-	if len(columnRenameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, columnRenameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
-	changes, indexRenames, renameQuestions, err := resolveIndexRenames(changes, resolver, currentFingerprint, desiredFingerprint)
+	changes, indexRenames, err := resolveIndexRenames(changes, renames)
 	if err != nil {
 		return protocol.Result{}, err
 	}
-	if len(renameQuestions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, renameQuestions
-		scopeQuestions(result.Questions, current, desired)
-		return result, nil
+	if len(renames.pending) > 0 {
+		return needsInput(renames.pending)
 	}
 	if options.PreserveSurplus {
 		changes, result.Preserved = preserveSurplus(changes)
@@ -363,13 +335,8 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	}
 	questions = append(questions, bridgeQuestions...)
 	if len(questions) > 0 {
-		if err := resolver.ValidateAllUsed(); err != nil {
-			return protocol.Result{}, err
-		}
-		result.Status, result.Questions = protocol.NeedsInput, questions
-		scopeQuestions(result.Questions, current, desired)
 		result.Guidance = partitionReconfigurationGuidance(changes, current, desired, options)
-		return result, nil
+		return needsInput(questions)
 	}
 	var reconciliationUnsupported []string
 	for _, id := range sortedReconciliationIDs(choices.reconciliation) {
@@ -1420,17 +1387,6 @@ func filterEquivalentDefaults(changes []change.Change, equivalent func(current, 
 	return filtered, nil
 }
 
-// constraintRenameOutcome records what happened to one rename candidate so
-// that a foreign key whose referenced key is renamed in the same plan can be
-// gated on the answer for that key.
-type constraintRenameOutcome int
-
-const (
-	constraintRenameUnresolved constraintRenameOutcome = iota + 1
-	constraintRenameConfirmed
-	constraintRenameDeclined
-)
-
 // resolveConstraintRenames asks a fingerprint-bound question for every
 // ordinary-table constraint that differs from a desired constraint only by
 // name. It runs in two passes. The first pass handles every constraint whose
@@ -1440,52 +1396,30 @@ const (
 // still metadata-only, but it is only a candidate while the referenced key is
 // itself a rename candidate that the user has not declined. A foreign key is
 // therefore never renamed unless its referenced key is renamed with it.
-func resolveConstraintRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameConstraint, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindConstraint {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		} else if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveConstraintRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameConstraint, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindConstraint)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameConstraint
-	var questions []protocol.Question
 	candidateOf := make(map[pgschema.ID]pgschema.ID)
-	outcomes := make(map[pgschema.ID]constraintRenameOutcome)
 
 	ask := func(drop, candidate change.Change) error {
 		before, after := drop.Before.(pgschema.Constraint), candidate.After.(pgschema.Constraint)
-		candidateOf[drop.ID] = candidate.ID
-		question := protocol.Question{
-			ID: "rename_constraint:" + drop.ID.String(), Kind: "rename_constraint", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, []change.Change{candidate}, consumed)
 		if err != nil {
 			return err
 		}
-		if !found {
-			outcomes[drop.ID] = constraintRenameUnresolved
-			questions = append(questions, question)
+		if outcome == renameDeclined {
 			return nil
 		}
-		if answer != candidate.ID.String() {
-			outcomes[drop.ID] = constraintRenameDeclined
+		candidateOf[drop.ID] = candidate.ID
+		if outcome == renameUnresolved {
 			return nil
 		}
 		fromIndexes, toIndexes, ok := constraintRenameIndexes(current, desired, before, after)
 		if !ok {
-			outcomes[drop.ID] = constraintRenameDeclined
+			delete(candidateOf, drop.ID)
 			return nil
 		}
-		outcomes[drop.ID] = constraintRenameConfirmed
 		consumed[drop.ID], consumed[candidate.ID] = true, true
 		for i := range fromIndexes {
 			consumed[fromIndexes[i].ObjectID()] = true
@@ -1518,7 +1452,7 @@ func resolveConstraintRenames(changes []change.Change, current, desired *pgschem
 			continue
 		}
 		if err := ask(drop, candidates[0]); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -1533,7 +1467,7 @@ func resolveConstraintRenames(changes []change.Change, current, desired *pgschem
 				if consumed[create.ID] || after.Parent != nil || constraintTableIsPartitioned(desired, after.Table) {
 					continue
 				}
-				if !equivalentForeignKeyForRename(before, after, currentKeys, desiredKeys, candidateOf, outcomes) {
+				if !equivalentForeignKeyForRename(before, after, currentKeys, desiredKeys, candidateOf) {
 					continue
 				}
 				candidatesByDrop[drop.ID] = append(candidatesByDrop[drop.ID], create)
@@ -1546,20 +1480,11 @@ func resolveConstraintRenames(changes []change.Change, current, desired *pgschem
 				continue
 			}
 			if err := ask(drop, candidates[0]); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func equivalentConstraintForRename(before, after pgschema.Constraint) bool {
@@ -1612,7 +1537,7 @@ func renameKeyConstraints(snapshot *pgschema.Snapshot) map[renameKeyRef]pgschema
 // candidate in the same plan and has not been declined. Every other catalog
 // field, including the referenced table, columns, actions and equality
 // operators, must still be identical.
-func equivalentForeignKeyForRename(before, after pgschema.Constraint, currentKeys, desiredKeys map[renameKeyRef]pgschema.Constraint, candidateOf map[pgschema.ID]pgschema.ID, outcomes map[pgschema.ID]constraintRenameOutcome) bool {
+func equivalentForeignKeyForRename(before, after pgschema.Constraint, currentKeys, desiredKeys map[renameKeyRef]pgschema.Constraint, candidateOf map[pgschema.ID]pgschema.ID) bool {
 	if before.Type != pgschema.ConstraintForeign || after.Type != pgschema.ConstraintForeign ||
 		before.Reference == nil || after.Reference == nil ||
 		before.UsingIndex == "" || after.UsingIndex == "" || before.UsingIndex == after.UsingIndex {
@@ -1627,9 +1552,6 @@ func equivalentForeignKeyForRename(before, after pgschema.Constraint, currentKey
 		return false
 	}
 	if candidateOf[beforeKey.ObjectID()] != afterKey.ObjectID() {
-		return false
-	}
-	if outcome := outcomes[beforeKey.ObjectID()]; outcome != constraintRenameConfirmed && outcome != constraintRenameUnresolved {
 		return false
 	}
 	before.UsingIndex, after.UsingIndex = "", ""
@@ -1696,22 +1618,10 @@ func detachedConstraintIndexes(changes []change.Change) []pgschema.Index {
 	return indexes
 }
 
-func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameEnum, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindEnum {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameEnum, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindEnum)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameEnum
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Enum)
 		var candidates []change.Change
@@ -1726,21 +1636,11 @@ func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snap
 		}
 		candidate := candidates[0]
 		to := candidate.After.(pgschema.Enum)
-		question := protocol.Question{
-			ID: "rename_enum:" + drop.ID.String(), Kind: "rename_enum", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			for _, item := range changes {
 				if item.Kind != change.Modify || item.ID.Kind != pgschema.KindColumn {
@@ -1754,16 +1654,7 @@ func resolveEnumRenames(changes []change.Change, current, desired *pgschema.Snap
 			renames = append(renames, renameEnum{from: from, to: to})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func enumDependentsEquivalent(current, desired *pgschema.Snapshot, from, to pgschema.Enum) bool {
@@ -1851,16 +1742,7 @@ func resolveExtensionMoves(changes []change.Change) ([]change.Change, []moveExte
 		consumed[item.ID], consumed[candidate.ID] = true, true
 		moves = append(moves, moveExtension{from: from, to: to})
 	}
-	if len(consumed) == 0 {
-		return changes, moves
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, moves
+	return unconsumedChanges(changes, consumed), moves
 }
 
 func renderExtensionMove(move moveExtension) []protocol.Statement {
@@ -1897,22 +1779,10 @@ func dependsOnMovedExtension(snapshot *pgschema.Snapshot, id pgschema.ID, moves 
 	return visit(id)
 }
 
-func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string, direct, preserveSurplus bool, identityHints []protocol.Hint) ([]change.Change, []renameColumn, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindColumn {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver, direct bool, identityHints []protocol.Hint) ([]change.Change, []renameColumn, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindColumn)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameColumn
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Column)
 		var candidates []change.Change
@@ -1922,47 +1792,11 @@ func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Sn
 				candidates = append(candidates, create)
 			}
 		}
-		if len(candidates) == 0 {
-			continue
-		}
-		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID.String() < candidates[j].ID.String() })
-		choices := make([]string, 0, len(candidates)+1)
-		for _, candidate := range candidates {
-			choices = append(choices, candidate.ID.String())
-		}
-		fallback := "create"
-		if preserveSurplus {
-			fallback = "preserve"
-		}
-		choices = append(choices, fallback)
-		question := protocol.Question{
-			ID: "rename_column:" + drop.ID.String(), Kind: "rename_column", Key: drop.ID.String(),
-			Message:            "Which desired column, if any, is the new identity of " + drop.ID.String() + "?",
-			Choices:            choices,
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		candidate, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer != "create" && answer != "preserve" {
-			var candidate change.Change
-			for _, possible := range candidates {
-				if possible.ID.String() == answer {
-					candidate = possible
-					break
-				}
-			}
-			if candidate.ID.Kind == "" {
-				return nil, nil, nil, fmt.Errorf("resolved column rename candidate %q is unavailable", answer)
-			}
-			if consumed[candidate.ID] {
-				return nil, nil, nil, fmt.Errorf("desired column %s was selected as more than one rename target", candidate.ID)
-			}
+		if outcome == renameConfirmed {
 			to := candidate.After.(pgschema.Column)
 			crossType := from.Type != to.Type
 			if crossType {
@@ -2011,16 +1845,7 @@ func resolveColumnRenames(changes []change.Change, current, desired *pgschema.Sn
 		}
 	}
 	consumeAutomaticColumnRenameDependents(current, desired, renames, consumed)
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 // consumeAutomaticColumnRenameDependents keeps out of the plan every
@@ -3071,23 +2896,11 @@ func desiredViewDefinitionGuidance(definitions []string) string {
 	return "\n" + strings.Join(lines, "\n")
 }
 
-func resolveTableRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string, preserveSurplus bool, identityHints []protocol.Hint) ([]change.Change, []renameTable, []protocol.Question, []string, []protocol.DecisionAnalysis, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindTable {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveTableRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver, identityHints []protocol.Hint) ([]change.Change, []renameTable, []string, []protocol.DecisionAnalysis, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindTable)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameTable
 	var compoundColumnChanges []change.Change
-	var questions []protocol.Question
 	var analysis []protocol.DecisionAnalysis
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Table)
@@ -3102,47 +2915,11 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 				analysis = append(analysis, protocol.DecisionAnalysis{Kind: "rename_table", From: drop.ID.String(), To: create.ID.String(), Outcome: "rejected", Reason: reason})
 			}
 		}
-		if len(candidates) == 0 {
-			continue
-		}
-		sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID.String() < candidates[j].ID.String() })
-		choices := make([]string, 0, len(candidates)+1)
-		for _, candidate := range candidates {
-			choices = append(choices, candidate.ID.String())
-		}
-		noRenameChoice := "create"
-		if preserveSurplus {
-			noRenameChoice = "preserve"
-		}
-		choices = append(choices, noRenameChoice)
-		question := protocol.Question{
-			ID: "rename_table:" + drop.ID.String(), Kind: "rename_table", Key: drop.ID.String(),
-			Message:            "Which desired table, if any, is the new identity of " + drop.ID.String() + "?",
-			Choices:            choices,
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		candidate, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, nil, analysis, err
+			return nil, nil, nil, analysis, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer != noRenameChoice {
-			var candidate change.Change
-			for _, possible := range candidates {
-				if possible.ID.String() == answer {
-					candidate = possible
-					break
-				}
-			}
-			if candidate.ID.Kind == "" {
-				return nil, nil, nil, nil, analysis, fmt.Errorf("resolved table rename candidate %q is unavailable", answer)
-			}
-			if consumed[candidate.ID] {
-				return nil, nil, nil, nil, analysis, fmt.Errorf("desired table %s was selected as more than one rename target", candidate.ID)
-			}
+		if outcome == renameConfirmed {
 			to := candidate.After.(pgschema.Table)
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			if !equivalentTableForRename(current, desired, from, to) {
@@ -3213,7 +2990,7 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 					continue
 				}
 				if _, exists := desired.Object(view.ObjectID()); exists {
-					return nil, nil, nil, []string{"table_rename_dependent_view:" + view.ObjectID().String()}, analysis, nil
+					return nil, nil, []string{"table_rename_dependent_view:" + view.ObjectID().String()}, analysis, nil
 				}
 			}
 			// PostgreSQL updates foreign keys in other tables when their
@@ -3234,7 +3011,7 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 			}
 			columns, privileges, compatibilityUnsupported := tableRenameCompatibility(current, desired, from, to)
 			if len(compatibilityUnsupported) > 0 {
-				return nil, nil, nil, compatibilityUnsupported, analysis, nil
+				return nil, nil, compatibilityUnsupported, analysis, nil
 			}
 			renames = append(renames, renameTable{
 				from: from, to: to, compatibilityColumns: columns, compatibilityPrivileges: privileges, derivedChildRenames: derivedChildRenames,
@@ -3243,22 +3020,16 @@ func resolveTableRenames(changes []change.Change, current, desired *pgschema.Sna
 		}
 	}
 	if len(consumed) == 0 {
-		return changes, renames, questions, nil, analysis, nil
+		return changes, renames, nil, analysis, nil
 	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	filtered = append(filtered, compoundColumnChanges...)
+	filtered := append(unconsumedChanges(changes, consumed), compoundColumnChanges...)
 	sort.Slice(filtered, func(i, j int) bool {
 		if filtered[i].ID.String() == filtered[j].ID.String() {
 			return filtered[i].Kind < filtered[j].Kind
 		}
 		return filtered[i].ID.String() < filtered[j].ID.String()
 	})
-	return filtered, renames, questions, nil, analysis, nil
+	return filtered, renames, nil, analysis, nil
 }
 
 // retainedTableRenameViews captures PostgreSQL's native pg_rewrite update for
@@ -3305,22 +3076,10 @@ func viewDependsOnTable(snapshot *pgschema.Snapshot, view pgschema.ID, table pgs
 	return false
 }
 
-func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameView, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindView && item.ID.Kind != pgschema.KindMatView {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameView, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindView, pgschema.KindMatView)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameView
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.View)
 		var candidates []change.Change
@@ -3342,21 +3101,11 @@ func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snap
 		if !safe {
 			continue
 		}
-		question := protocol.Question{
-			ID: "rename_view:" + drop.ID.String(), Kind: "rename_view", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			for _, rewrite := range indexChanges {
 				consumed[rewrite.before.ObjectID()], consumed[rewrite.after.ObjectID()] = true, true
@@ -3370,16 +3119,7 @@ func resolveViewRenames(changes []change.Change, current, desired *pgschema.Snap
 			renames = append(renames, renameView{from: from, to: candidate.After.(pgschema.View), dependents: dependentRewrites, indexComments: indexChanges})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func materializedViewRenameIndexes(changes []change.Change, from, to pgschema.ID) ([]indexCommentRewrite, bool) {
@@ -3718,22 +3458,10 @@ func renderIndexCommentRewrite(rewrite indexCommentRewrite) []protocol.Statement
 	return []protocol.Statement{statement("COMMENT ON INDEX "+qualified(rewrite.after.Table.Schema, rewrite.after.Name)+" IS "+value+";", "contract", "safe", true)}
 }
 
-func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.Snapshot, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameRoutine, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindRoutine {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.Snapshot, r *renameResolver) ([]change.Change, []renameRoutine, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindRoutine)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameRoutine
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Routine)
 		var candidates []change.Change
@@ -3751,21 +3479,11 @@ func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.S
 		if !safe {
 			continue
 		}
-		question := protocol.Question{
-			ID: "rename_routine:" + drop.ID.String(), Kind: "rename_routine", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "? Routine names are application contracts; confirm explicitly.",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			for _, rewrite := range triggerRewrites {
 				consumed[rewrite.before.ObjectID()] = true
@@ -3776,16 +3494,7 @@ func resolveRoutineRenames(changes []change.Change, current, desired *pgschema.S
 			renames = append(renames, renameRoutine{from: from, to: candidate.After.(pgschema.Routine), triggers: triggerRewrites})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 // retainedMaterializedRoutineDependents identifies materialized views whose
@@ -3938,22 +3647,10 @@ func renderDependentTriggerRewrite(rewrite triggerRewrite) []protocol.Statement 
 	return statements
 }
 
-func resolveTriggerRenames(changes []change.Change, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameTrigger, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindTrigger {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveTriggerRenames(changes []change.Change, r *renameResolver) ([]change.Change, []renameTrigger, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindTrigger)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameTrigger
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Trigger)
 		var candidates []change.Change
@@ -3967,35 +3664,16 @@ func resolveTriggerRenames(changes []change.Change, resolver *protocol.Resolver,
 			continue
 		}
 		candidate := candidates[0]
-		question := protocol.Question{
-			ID: "rename_trigger:" + drop.ID.String(), Kind: "rename_trigger", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			renames = append(renames, renameTrigger{from: from, to: candidate.After.(pgschema.Trigger)})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func equivalentTriggerForRename(from, to pgschema.Trigger) bool {
@@ -4646,22 +4324,10 @@ func renderDerivedTableChildRename(rename tableChildRename, table pgschema.Table
 	}
 }
 
-func resolveIndexRenames(changes []change.Change, resolver *protocol.Resolver, currentFingerprint, desiredFingerprint string) ([]change.Change, []renameIndex, []protocol.Question, error) {
-	var drops, creates []change.Change
-	for _, item := range changes {
-		if item.ID.Kind != pgschema.KindIndex {
-			continue
-		}
-		if item.Kind == change.Drop {
-			drops = append(drops, item)
-		}
-		if item.Kind == change.Create {
-			creates = append(creates, item)
-		}
-	}
+func resolveIndexRenames(changes []change.Change, r *renameResolver) ([]change.Change, []renameIndex, error) {
+	drops, creates := renameEndpoints(changes, pgschema.KindIndex)
 	consumed := make(map[pgschema.ID]bool)
 	var renames []renameIndex
-	var questions []protocol.Question
 	for _, drop := range drops {
 		from := drop.Before.(pgschema.Index)
 		var candidates []change.Change
@@ -4676,35 +4342,16 @@ func resolveIndexRenames(changes []change.Change, resolver *protocol.Resolver, c
 		}
 		candidate := candidates[0]
 		to := candidate.After.(pgschema.Index)
-		question := protocol.Question{
-			ID: "rename_index:" + drop.ID.String(), Kind: "rename_index", Key: drop.ID.String(),
-			Message:            "Was " + drop.ID.String() + " renamed to " + candidate.ID.String() + "?",
-			Choices:            []string{candidate.ID.String(), "create"},
-			CurrentFingerprint: currentFingerprint, DesiredFingerprint: desiredFingerprint,
-		}
-		answer, found, err := resolver.Resolve(question)
+		_, outcome, err := r.choose(drop.ID, candidates, consumed)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
-		if !found {
-			questions = append(questions, question)
-			continue
-		}
-		if answer == candidate.ID.String() {
+		if outcome == renameConfirmed {
 			consumed[drop.ID], consumed[candidate.ID] = true, true
 			renames = append(renames, renameIndex{from: from, to: to})
 		}
 	}
-	if len(consumed) == 0 {
-		return changes, renames, questions, nil
-	}
-	filtered := make([]change.Change, 0, len(changes)-len(consumed))
-	for _, item := range changes {
-		if !consumed[item.ID] {
-			filtered = append(filtered, item)
-		}
-	}
-	return filtered, renames, questions, nil
+	return unconsumedChanges(changes, consumed), renames, nil
 }
 
 func equivalentIndexForRename(from, to pgschema.Index) bool {
