@@ -9096,60 +9096,8 @@ func isSimpleNotNullCheck(definition, columnName string) bool {
 	if strings.HasSuffix(strings.ToUpper(expression), " NOT VALID") {
 		expression = strings.TrimSpace(expression[:len(expression)-len(" NOT VALID")])
 	}
-	for {
-		stripped, ok := stripOuterSQLParentheses(expression)
-		if !ok {
-			break
-		}
-		expression = stripped
-	}
-	compact := strings.Join(strings.Fields(expression), "")
-	const predicate = "ISNOTNULL"
-	if len(compact) <= len(predicate) || !strings.EqualFold(compact[len(compact)-len(predicate):], predicate) {
-		return false
-	}
-	identifier := compact[:len(compact)-len(predicate)]
-	quotedIdentifier := strings.Join(strings.Fields(quote(columnName)), "")
-	return identifier == strings.Join(strings.Fields(columnName), "") || identifier == quotedIdentifier
-}
-
-func stripOuterSQLParentheses(expression string) (string, bool) {
-	expression = strings.TrimSpace(expression)
-	if len(expression) < 2 || expression[0] != '(' || expression[len(expression)-1] != ')' {
-		return expression, false
-	}
-	depth := 0
-	inQuote := false
-	for index := 0; index < len(expression); index++ {
-		character := expression[index]
-		if character == '\'' {
-			if inQuote && index+1 < len(expression) && expression[index+1] == '\'' {
-				index++
-				continue
-			}
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote {
-			continue
-		}
-		switch character {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 && index != len(expression)-1 {
-				return expression, false
-			}
-			if depth < 0 {
-				return expression, false
-			}
-		}
-	}
-	if depth != 0 || inQuote {
-		return expression, false
-	}
-	return strings.TrimSpace(expression[1 : len(expression)-1]), true
+	match := checkNotNullPattern.FindStringSubmatch(pgschema.StripOuterParentheses(expression))
+	return match != nil && unquoteCheckIdentifier(match[1]) == columnName
 }
 
 func droppingPrimaryKeyForColumn(current, desired *pgschema.Snapshot, column pgschema.ID) bool {

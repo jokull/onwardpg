@@ -1669,10 +1669,29 @@ func TestSimpleNotNullCheckRecognizerIsNarrow(t *testing.T) {
 		`CHECK ((amount > 0))`,
 		`CHECK ((amount IS NOT NULL) AND (amount > 0))`,
 		`CHECK ((other IS NOT NULL))`,
+		`CHECK (("a mount" IS NOT NULL))`,
 	} {
 		if isSimpleNotNullCheck(definition, "amount") {
 			t.Fatalf("recognized non-equivalent check %q", definition)
 		}
+	}
+}
+
+func TestBuildCannotReuseNotNullCheckForADifferentQuotedColumn(t *testing.T) {
+	table := pgschema.Table{Schema: "app", Name: "orders"}
+	before := pgschema.Column{Table: table.ObjectID(), Name: "amount", Type: "integer"}
+	after := before
+	after.NotNull = true
+	other := pgschema.Column{Table: table.ObjectID(), Name: "a mount", Type: "integer"}
+	check := pgschema.Constraint{
+		Table: table.ObjectID(), Name: "other_nn", Type: pgschema.ConstraintCheck,
+		Definition: `CHECK (("a mount" IS NOT NULL))`, Validated: true,
+	}
+	current := snapshotForTest(t, table, before, other, check)
+	desired := snapshotForTest(t, table, after, other, check)
+	plan := buildForTest(t, current, desired, []protocol.Answer{{Kind: "set_not_null", Key: after.ObjectID().String(), Value: "staged"}}, Options{})
+	if plan.Status != protocol.Planned || !strings.Contains(joinSQL(plan), "VALIDATE CONSTRAINT") {
+		t.Fatalf("staged amount check missing: %s", joinSQL(plan))
 	}
 }
 

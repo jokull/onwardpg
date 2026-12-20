@@ -415,6 +415,18 @@ func TestNormalizeDefaultEquivalentTimestampForms(t *testing.T) {
 	}
 }
 
+func TestNormalizeDefaultIgnoresParenthesesInsideQuotes(t *testing.T) {
+	for _, expression := range []string{
+		`('('::text || (now())::text) || ((now())::text || ')'::text)`,
+		`("a(b"()) + ("c)d"())`,
+	} {
+		wrapped := "(" + expression + ")"
+		if got := *NormalizeDefault(&wrapped); got != expression {
+			t.Errorf("normalized default = %q, want %q", got, expression)
+		}
+	}
+}
+
 func TestCanonicalOrderFollowsEveryAdd(t *testing.T) {
 	snapshot := New()
 	if ids := snapshot.IDs(); ids == nil || len(ids) != 0 {

@@ -78,6 +78,7 @@ CREATE TABLE "` + schemaName + `".orders (
   external_id bigint NOT NULL DEFAULT nextval('"` + schemaName + `".orders_external_id_seq'::regclass),
   state "` + schemaName + `".state NOT NULL DEFAULT 'open',
   note text,
+  label text DEFAULT ('(' || now()::text) || (now()::text || ')'),
   sort_key text COLLATE "C",
   CONSTRAINT orders_pkey PRIMARY KEY (id)
 );

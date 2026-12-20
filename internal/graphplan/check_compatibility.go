@@ -310,7 +310,7 @@ const (
 )
 
 func checkDNF(expression string) ([][]string, bool) {
-	expression = stripOuterParentheses(strings.TrimSpace(expression))
+	expression = pgschema.StripOuterParentheses(expression)
 	if expression == "" {
 		return nil, false
 	}
@@ -346,7 +346,7 @@ func checkDNF(expression string) ([][]string, bool) {
 		}
 		return result, true
 	}
-	return [][]string{{stripOuterParentheses(expression)}}, true
+	return [][]string{{pgschema.StripOuterParentheses(expression)}}, true
 }
 
 func splitTopLevelCheckBoolean(expression, keyword string) []string {
@@ -411,10 +411,10 @@ func isCheckIdentifierByte(value byte) bool {
 
 func checkConjunctionImplies(before, after []string, notNullColumns map[string]bool) bool {
 	for _, wanted := range after {
-		wanted = stripOuterParentheses(strings.TrimSpace(wanted))
+		wanted = pgschema.StripOuterParentheses(wanted)
 		matched := false
 		for _, available := range before {
-			available = stripOuterParentheses(strings.TrimSpace(available))
+			available = pgschema.StripOuterParentheses(available)
 			if available == wanted || finiteAtomImpliesFinite(available, wanted) || finiteAtomImpliesRegex(available, wanted) {
 				matched = true
 				break
@@ -500,7 +500,7 @@ func unquoteCheckIdentifier(value string) string {
 }
 
 func finiteCheckDomain(expression string) (string, map[string]bool, bool) {
-	expression = stripOuterParentheses(strings.TrimSpace(expression))
+	expression = pgschema.StripOuterParentheses(expression)
 	match := checkAnyPattern.FindStringSubmatch(expression)
 	if match == nil {
 		match = checkInPattern.FindStringSubmatch(expression)
@@ -550,39 +550,6 @@ func checkExpression(constraint pgschema.Constraint) string {
 		}
 	}
 	return ""
-}
-
-func stripOuterParentheses(value string) string {
-	for len(value) >= 2 && value[0] == '(' && value[len(value)-1] == ')' && outerParenthesesCover(value) {
-		value = strings.TrimSpace(value[1 : len(value)-1])
-	}
-	return value
-}
-
-func outerParenthesesCover(value string) bool {
-	depth, quoted := 0, false
-	for index := 0; index < len(value); index++ {
-		switch value[index] {
-		case '\'':
-			if quoted && index+1 < len(value) && value[index+1] == '\'' {
-				index++
-				continue
-			}
-			quoted = !quoted
-		case '(':
-			if !quoted {
-				depth++
-			}
-		case ')':
-			if !quoted {
-				depth--
-				if depth == 0 && index != len(value)-1 {
-					return false
-				}
-			}
-		}
-	}
-	return depth == 0 && !quoted
 }
 
 func parseCheckStringLiterals(value string) (map[string]bool, bool) {

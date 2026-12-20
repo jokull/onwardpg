@@ -604,37 +604,12 @@ func NormalizeDefault(value *string) *string {
 	if value == nil {
 		return nil
 	}
-	normalized := strings.TrimSpace(*value)
-	for hasOuterParens(normalized) {
-		normalized = strings.TrimSpace(normalized[1 : len(normalized)-1])
-	}
+	normalized := StripOuterParentheses(*value)
 	switch strings.ToLower(normalized) {
 	case "current_timestamp", "transaction_timestamp()", "now()":
 		normalized = "now()"
 	}
 	return &normalized
-}
-
-func hasOuterParens(value string) bool {
-	if len(value) < 2 || value[0] != '(' || value[len(value)-1] != ')' {
-		return false
-	}
-	depth := 0
-	for i, r := range value {
-		switch r {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 && i != len(value)-1 {
-				return false
-			}
-			if depth < 0 {
-				return false
-			}
-		}
-	}
-	return depth == 0
 }
 
 func (s *Snapshot) AddDependency(object, dependency ID) error {
