@@ -392,6 +392,40 @@ func TestCanonicalOrderFollowsEveryAdd(t *testing.T) {
 	}
 }
 
+func TestColumnsFollowDeclarationOrderWithinOneTable(t *testing.T) {
+	snapshot := New()
+	orders := Table{Schema: "app", Name: "orders"}.ObjectID()
+	for _, table := range []ID{
+		orders,
+		Table{Schema: "app", Name: "orders_archive"}.ObjectID(),
+		Table{Schema: "other", Name: "orders"}.ObjectID(),
+	} {
+		if err := snapshot.Add(Column{Table: table, Name: "z", Position: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	columns := snapshot.Columns(orders)
+	if len(columns) != 1 || columns[0].Table != orders {
+		t.Fatalf("orders columns = %#v", columns)
+	}
+	columns[0].Name = "edited"
+	for _, name := range []string{"b", "a"} {
+		if err := snapshot.Add(Column{Table: orders, Name: name, Position: 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var names []string
+	for _, column := range snapshot.Columns(orders) {
+		names = append(names, column.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"z", "a", "b"}) {
+		t.Fatalf("columns after Add = %v", names)
+	}
+	if got := snapshot.Columns(ID{Kind: KindView, Schema: "app", Name: "orders"}); len(got) != 0 {
+		t.Fatalf("columns from a different relation = %#v", got)
+	}
+}
+
 func TestIDsReturnsASliceTheCallerOwns(t *testing.T) {
 	snapshot := New()
 	for _, name := range []string{"a", "b", "c"} {

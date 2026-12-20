@@ -967,103 +967,6 @@ func preserveSurplus(changes []change.Change) ([]change.Change, []string) {
 	return kept, preserved
 }
 
-// unreachableColumnPhysicalOrder identifies declarative column positions that
-// PostgreSQL cannot reach with ALTER TABLE. The planner keeps these as visible
-// compatibility evidence, while semantic equality and convergence ignore the
-// ordinal: replacing a table merely to match source-file layout would be a
-// disproportionate and dangerous migration.
-func unreachableColumnPhysicalOrder(current, desired *pgschema.Snapshot, tableRenames []renameTable, columnRenames []renameColumn) []string {
-	tableTargets := make(map[pgschema.ID]pgschema.ID)
-	for _, object := range current.Objects() {
-		table, ok := object.(pgschema.Table)
-		if !ok {
-			continue
-		}
-		if _, exists := desired.Object(table.ObjectID()); exists {
-			tableTargets[table.ObjectID()] = table.ObjectID()
-		}
-	}
-	for _, rename := range tableRenames {
-		tableTargets[rename.from.ObjectID()] = rename.to.ObjectID()
-	}
-
-	columnTargets := make(map[pgschema.ID]pgschema.ID)
-	for _, rename := range columnRenames {
-		columnTargets[rename.from.ObjectID()] = rename.to.ObjectID()
-	}
-
-	var unsupported []string
-	for currentTable, desiredTable := range tableTargets {
-		currentColumns := tableColumns(current, currentTable)
-		desiredColumns := tableColumns(desired, desiredTable)
-		if len(currentColumns) == 0 || len(desiredColumns) == 0 {
-			continue
-		}
-		positionsKnown := true
-		for _, column := range append(append([]pgschema.Column(nil), currentColumns...), desiredColumns...) {
-			if column.Position <= 0 {
-				positionsKnown = false
-				break
-			}
-		}
-		if !positionsKnown {
-			continue
-		}
-		desiredByID := make(map[pgschema.ID]pgschema.Column, len(desiredColumns))
-		for _, column := range desiredColumns {
-			desiredByID[column.ObjectID()] = column
-		}
-		matchedDesired := make(map[pgschema.ID]bool, len(currentColumns))
-		var currentRetained []pgschema.ID
-		for _, before := range currentColumns {
-			targetID, renamed := columnTargets[before.ObjectID()]
-			if !renamed {
-				targetID = pgschema.ID{Kind: pgschema.KindColumn, Schema: desiredTable.Schema, Name: desiredTable.Name, Part: before.Name}
-			}
-			if _, exists := desiredByID[targetID]; !exists {
-				continue
-			}
-			matchedDesired[targetID] = true
-			currentRetained = append(currentRetained, targetID)
-		}
-		if len(currentRetained) == 0 {
-			continue
-		}
-		var desiredRetained []pgschema.ID
-		lastRetainedPosition := 0
-		for _, after := range desiredColumns {
-			if matchedDesired[after.ObjectID()] {
-				desiredRetained = append(desiredRetained, after.ObjectID())
-				lastRetainedPosition = after.Position
-			}
-		}
-		desiredOrdinal := make(map[pgschema.ID]int, len(desiredRetained))
-		for index, id := range desiredRetained {
-			desiredOrdinal[id] = index + 1
-		}
-		for index, id := range currentRetained {
-			if index < len(desiredRetained) && desiredRetained[index] == id {
-				continue
-			}
-			after := desiredByID[id]
-			unsupported = append(unsupported, fmt.Sprintf(
-				"column_physical_order:%s.%s:retained_column:%s:current_order=%d:desired_order=%d",
-				desiredTable.Schema, desiredTable.Name, after.Name, index+1, desiredOrdinal[id],
-			))
-		}
-		for _, after := range desiredColumns {
-			if matchedDesired[after.ObjectID()] || after.Position > lastRetainedPosition {
-				continue
-			}
-			unsupported = append(unsupported, fmt.Sprintf(
-				"column_physical_order:%s.%s:inserted_column:%s:desired=%d:last_retained=%d",
-				desiredTable.Schema, desiredTable.Name, after.Name, after.Position, lastRetainedPosition,
-			))
-		}
-	}
-	return unionStrings(unsupported, nil)
-}
-
 func unsupportedResult(result protocol.Result, resolver *protocol.Resolver, unsupported []string) (protocol.Result, error) {
 	if err := resolver.ValidateAllUsed(); err != nil {
 		return protocol.Result{}, err
@@ -5059,7 +4962,7 @@ func renderCreate(object pgschema.Object, desired *pgschema.Snapshot, createdTab
 		}
 		return statements, nil, nil, nil
 	case pgschema.Table:
-		columns := tableColumns(desired, object.ObjectID())
+		columns := desired.Columns(object.ObjectID())
 		definitions := make([]string, 0, len(columns))
 		consumed := make([]pgschema.ID, 0, len(columns))
 		for _, column := range columns {
@@ -8795,7 +8698,7 @@ func partitionShadowDDL(snapshot *pgschema.Snapshot, tables []pgschema.Table, na
 			prefix = "CREATE UNLOGGED TABLE "
 		}
 		if table.PartitionOf == nil {
-			columns := tableColumns(snapshot, table.ObjectID())
+			columns := snapshot.Columns(table.ObjectID())
 			definitions := make([]string, 0, len(columns))
 			for _, column := range columns {
 				definitions = append(definitions, renderColumn(column))
@@ -8819,7 +8722,7 @@ func partitionShadowDDL(snapshot *pgschema.Snapshot, tables []pgschema.Table, na
 		if table.Comment != nil {
 			create = append(create, "COMMENT ON TABLE "+name+" IS "+literal(*table.Comment)+";")
 		}
-		for _, column := range tableColumns(snapshot, table.ObjectID()) {
+		for _, column := range snapshot.Columns(table.ObjectID()) {
 			if column.Comment != nil {
 				create = append(create, "COMMENT ON COLUMN "+name+"."+quote(column.Name)+" IS "+literal(*column.Comment)+";")
 			}
@@ -8915,7 +8818,7 @@ func partitionKeyCoverageEvidence(snapshot *pgschema.Snapshot, tables []pgschema
 
 func partitionCopyColumns(snapshot *pgschema.Snapshot, table pgschema.ID) []string {
 	var result []string
-	for _, column := range tableColumns(snapshot, table) {
+	for _, column := range snapshot.Columns(table) {
 		if column.Generated == nil {
 			result = append(result, column.Name)
 		}
@@ -10305,22 +10208,6 @@ func coveredByParent(id pgschema.ID, schemas, tables map[pgschema.ID]bool) bool 
 		return true
 	}
 	return tables[(pgschema.View{Schema: id.Schema, Name: id.Name, Materialized: true}).ObjectID()]
-}
-
-func tableColumns(snapshot *pgschema.Snapshot, table pgschema.ID) []pgschema.Column {
-	var columns []pgschema.Column
-	for _, object := range snapshot.Objects() {
-		if column, ok := object.(pgschema.Column); ok && column.Table == table {
-			columns = append(columns, column)
-		}
-	}
-	sort.Slice(columns, func(i, j int) bool {
-		if columns[i].Position == columns[j].Position {
-			return columns[i].Name < columns[j].Name
-		}
-		return columns[i].Position < columns[j].Position
-	})
-	return columns
 }
 
 func indexesForRelation(snapshot *pgschema.Snapshot, relation pgschema.ID) []pgschema.Index {

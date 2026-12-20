@@ -661,6 +661,33 @@ func (s *Snapshot) Objects() []Object {
 	return objects
 }
 
+// Columns returns the table's columns in physical order, breaking ties by
+// name. The caller owns the slice. Membership comes from Column.Table even
+// for programmatically built snapshots without dependency edges.
+func (s *Snapshot) Columns(table ID) []Column {
+	// Canonical IDs put the columns of one relation in a contiguous range.
+	ids := s.canonicalOrder()
+	first := ID{Kind: KindColumn, Schema: table.Schema, Name: table.Name}
+	start := sort.Search(len(ids), func(i int) bool { return !lessID(ids[i], first) })
+	end := start
+	for end < len(ids) && ids[end].Kind == KindColumn && ids[end].Schema == table.Schema && ids[end].Name == table.Name {
+		end++
+	}
+	columns := make([]Column, 0, end-start)
+	for _, id := range ids[start:end] {
+		if column, ok := s.objects[id].(Column); ok && column.Table == table {
+			columns = append(columns, column)
+		}
+	}
+	sort.Slice(columns, func(i, j int) bool {
+		if columns[i].Position == columns[j].Position {
+			return columns[i].Name < columns[j].Name
+		}
+		return columns[i].Position < columns[j].Position
+	})
+	return columns
+}
+
 // Project returns a validated copy of the snapshot after applying a narrow
 // contextual projection. It exists for callers that must remove environmental
 // catalog state (for example, a dedicated read-only inspection role) without
