@@ -385,17 +385,13 @@ func (d decisions) reconcile(plan *protocol.Result, id pgschema.ID, statements [
 		}
 	}
 	if decision.Work != nil {
-		manual := manualWorkStatementPhase(*decision.Work, protocol.PhaseContract, "contract_reconciliation", "data_movement", "post_drain_writers_required")
-		manual.RequiresGates = unionStrings(manual.RequiresGates, externalGateIDs)
-		inserted = append(inserted, manual)
+		inserted = append(inserted, manualWorkStatements(*decision.Work, protocol.PhaseContract, "contract_reconciliation", "data_movement", "post_drain_writers_required")...)
 	}
 	for _, gate := range gates {
 		if gate.BooleanSQL == "" {
 			continue
 		}
-		assertion := inlineBooleanAssertion(gate, decision.Spec.TransitionID)
-		assertion.RequiresGates = unionStrings(assertion.RequiresGates, externalGateIDs)
-		inserted = append(inserted, assertion)
+		inserted = append(inserted, inlineBooleanAssertion(gate, decision.Spec.TransitionID))
 	}
 	result := make([]protocol.Statement, 0, len(statements)+len(inserted))
 	result = append(result, statements[:insertion]...)

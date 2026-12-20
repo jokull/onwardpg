@@ -62,7 +62,7 @@ func applySchemaQualifier(result *protocol.Result, schema, qualifier string) {
 		statement := &result.Statements[i]
 		if statement.Manual != nil {
 			statement.Manual = rewriteWork(*statement.Manual)
-			statement.SQL = manualWorkStatementPhase(*statement.Manual, statement.Phase).SQL
+			statement.SQL = manualWorkSQL(*statement.Manual)
 		} else {
 			statement.SQL = rewrite(statement.SQL)
 		}

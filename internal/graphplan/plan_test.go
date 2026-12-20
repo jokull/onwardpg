@@ -1103,8 +1103,16 @@ func TestBuildRequiresFingerprintBoundManualContractForPartitionReconfiguration(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if planned.Status != protocol.Planned || len(planned.Statements) != 1 || planned.Statements[0].Phase != protocol.PhaseContract || planned.Statements[0].Manual == nil || len(planned.Batches) != 1 || planned.Batches[0].Transactional {
-		t.Fatalf("expected a manual planned statement, got %#v", planned)
+	if planned.Status != protocol.Planned || len(planned.Statements) != 2 || len(planned.Batches) != 2 {
+		t.Fatalf("expected one nontransactional batch per entry, got %s with %d batches", planned.Status, len(planned.Batches))
+	}
+	for i, batch := range planned.Batches {
+		item := planned.Statements[i]
+		if batch.Transactional || len(batch.Statements) != 1 || batch.Statements[0].ID != item.ID ||
+			item.Phase != protocol.PhaseContract || item.Manual == nil || len(item.Manual.Statements) != 1 ||
+			item.Manual.Statements[0] != answers.Answers[0].Manual.Statements[i] || len(item.Manual.VerificationSQL) != i {
+			t.Fatalf("nontransactional entry %d = %#v", i, item)
+		}
 	}
 }
 

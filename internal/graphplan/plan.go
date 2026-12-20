@@ -392,7 +392,7 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	for _, rename := range routineRenames {
 		contractProviders[rename.to.ObjectID()] = true
 		if work, manual := choices.renameBridge[rename.from.ObjectID()]; manual {
-			result.Statements = append(result.Statements, manualWorkStatement(work, "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(work, protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
 		result.Statements = append(result.Statements, renderRoutineRename(rename)...)
@@ -419,7 +419,7 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	for _, rename := range viewRenames {
 		contractProviders[rename.to.ObjectID()] = true
 		if work, manual := choices.renameBridge[rename.from.ObjectID()]; manual {
-			result.Statements = append(result.Statements, manualWorkStatement(work, "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(work, protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
 		result.Statements = append(result.Statements, renderViewRename(rename)...)
@@ -440,7 +440,7 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 			contractProviders[rename.to.ObjectID()] = true
 		}
 		if work, manual := choices.renameBridge[rename.from.ObjectID()]; manual {
-			result.Statements = append(result.Statements, manualWorkStatement(work, "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(work, protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
 		if rename.crossType {
@@ -628,14 +628,14 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	// or which data postcondition the operator requires. Emit only the reviewed,
 	// fingerprint-bound contract supplied for that work.
 	for _, id := range sortedManualWorkIDs(choices.matViewRefresh) {
-		result.Statements = append(result.Statements, manualWorkStatement(choices.matViewRefresh[id], "materialized_view_refresh", "stale_materialized_view_data", "data_movement", "blocking_lock_possible"))
+		result.Statements = append(result.Statements, manualWorkStatements(choices.matViewRefresh[id], protocol.PhaseContract, "materialized_view_refresh", "stale_materialized_view_data", "data_movement", "blocking_lock_possible")...)
 	}
 	if err := resolver.ValidateAllUsed(); err != nil {
 		return protocol.Result{}, err
 	}
 	for _, rename := range tableRenames {
 		if rename.manualOnly {
-			result.Statements = append(result.Statements, manualWorkStatement(choices.renameBridge[rename.from.ObjectID()], "rename_compatibility_bridge", "application_contract"))
+			result.Statements = append(result.Statements, manualWorkStatements(choices.renameBridge[rename.from.ObjectID()], protocol.PhaseContract, "rename_compatibility_bridge", "application_contract")...)
 			continue
 		}
 		statements, err := renderTableRename(rename)
@@ -1902,8 +1902,8 @@ func renderColumnRename(rename renameColumn, strategy string, work protocol.Manu
 			"column_overlap_bridge", "data_movement", "table_scan", "unbounded_update", "long_transaction", "wal_volume", "replica_lag",
 		))
 	} else if work.ExecutionMode != protocol.ManualOperatorBatched && work.ExecutionMode != protocol.ManualExternalAttestation {
-		statements = append(statements, manualWorkStatementPhase(work, protocol.PhaseExpand,
-			"column_overlap_bridge", "rename_backfill", "data_movement", "operator_authored"))
+		statements = append(statements, manualWorkStatements(work, protocol.PhaseExpand,
+			"column_overlap_bridge", "rename_backfill", "data_movement", "operator_authored")...)
 	}
 	if strategy == "single_transaction" {
 		statements = append(statements, statement(
@@ -5132,7 +5132,7 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 			if !exists {
 				return nil, nil, []string{"partition_reconfiguration:" + next.ObjectID().String()}, nil
 			}
-			return []protocol.Statement{manualWorkStatement(work, "partition_reconfiguration", "data_movement", "access_exclusive_lock")}, nil, nil, nil
+			return manualWorkStatements(work, protocol.PhaseContract, "partition_reconfiguration", "data_movement", "access_exclusive_lock"), nil, nil, nil
 		}
 		var statements []protocol.Statement
 		if !reflect.DeepEqual(before.PartitionOf, next.PartitionOf) {
@@ -5158,7 +5158,7 @@ func renderModify(before, after pgschema.Object, choices decisions, options Opti
 				if !exists {
 					return nil, nil, []string{"partition_reconfiguration:" + next.ObjectID().String()}, nil
 				}
-				statements = append(statements, manualWorkStatement(work, "partition_reconfiguration", "data_movement", "access_exclusive_lock"))
+				statements = append(statements, manualWorkStatements(work, protocol.PhaseContract, "partition_reconfiguration", "data_movement", "access_exclusive_lock")...)
 			}
 		}
 		if before.Unlogged != next.Unlogged {
@@ -9347,20 +9347,36 @@ func withTimeoutGuidance(statement protocol.Statement, statementTimeoutMS, lockT
 	return statement
 }
 
-func manualWorkStatement(work protocol.ManualWork, hazards ...string) protocol.Statement {
-	return manualWorkStatementPhase(work, protocol.PhaseContract, hazards...)
-}
-
-func manualWorkStatementPhase(work protocol.ManualWork, phase string, hazards ...string) protocol.Statement {
+func manualWorkSQL(work protocol.ManualWork) string {
 	lines := []string{"-- PRODUCT-SPECIFIC SQL: " + work.Summary}
 	for _, verification := range work.VerificationSQL {
 		lines = append(lines, "-- Verify: "+verification)
 	}
-	lines = append(lines, work.Statements...)
-	return protocol.Statement{
-		SQL: strings.Join(lines, "\n"), Phase: phase, Safety: "manual",
-		Hazards: hazards, Manual: &work, NonTransactional: work.ExecutionMode == "non_transactional" || work.ExecutionMode == protocol.ManualNontransactionalOnce,
+	return strings.Join(append(lines, work.Statements...), "\n")
+}
+
+func manualWorkStatements(work protocol.ManualWork, phase string, hazards ...string) []protocol.Statement {
+	nonTransactional := work.ExecutionMode == protocol.ManualNontransactionalOnce
+	count := 1
+	if nonTransactional {
+		count = len(work.Statements)
 	}
+	statements := make([]protocol.Statement, count)
+	for i := range statements {
+		part := work
+		if nonTransactional {
+			part.Statements = []string{work.Statements[i]}
+			// Verify the complete operation only after its last query.
+			if i+1 < count {
+				part.VerificationSQL = nil
+			}
+		}
+		statements[i] = protocol.Statement{
+			SQL: manualWorkSQL(part), Phase: phase, Safety: "manual",
+			Hazards: hazards, Manual: &part, NonTransactional: nonTransactional,
+		}
+	}
+	return statements
 }
 
 // rebuildBatches groups the statements of each phase into execution batches.
