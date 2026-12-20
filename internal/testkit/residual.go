@@ -42,22 +42,19 @@ func AssertZeroResidual(ctx context.Context, adminURL string, desiredDDL []byte,
 		if err != nil {
 			return report, fmt.Errorf("build residual on pass %d: %w", pass, err)
 		}
-		if residual.Status != protocol.Planned || len(residual.Statements) != 0 || len(residual.Batches) != 0 || len(residual.Questions) != 0 || len(residual.Operations) != 0 || len(residual.Reconciliations) != 0 || len(residual.Guidance) != 0 || len(residual.Analysis) != 0 || len(residual.Unsupported) != 0 || len(residual.Ignored) != 0 || len(residual.Compatibility) != 0 || len(residual.Preserved) != 0 {
-			return report, fmt.Errorf("nonempty semantic residual on pass %d: status=%s statements=%d batches=%d questions=%d operations=%d reconciliations=%d guidance=%d analysis=%d unsupported=%v ignored=%v compatibility=%v preserved=%v", pass, residual.Status, len(residual.Statements), len(residual.Batches), len(residual.Questions), len(residual.Operations), len(residual.Reconciliations), len(residual.Guidance), len(residual.Analysis), residual.Unsupported, residual.Ignored, residual.Compatibility, residual.Preserved)
+		if residual.Status != protocol.Planned || len(residual.Statements) != 0 || len(residual.Batches) != 0 || len(residual.Questions) != 0 || len(residual.Operations) != 0 || len(residual.ContractGates) != 0 || len(residual.Reconciliations) != 0 || len(residual.Guidance) != 0 || len(residual.Analysis) != 0 || len(residual.Unsupported) != 0 || len(residual.Ignored) != 0 || len(residual.Compatibility) != 0 || len(residual.Preserved) != 0 {
+			return report, fmt.Errorf("nonempty semantic residual on pass %d: status=%s statements=%d batches=%d questions=%d operations=%d gates=%d reconciliations=%d guidance=%d analysis=%d unsupported=%v ignored=%v compatibility=%v preserved=%v", pass, residual.Status, len(residual.Statements), len(residual.Batches), len(residual.Questions), len(residual.Operations), len(residual.ContractGates), len(residual.Reconciliations), len(residual.Guidance), len(residual.Analysis), residual.Unsupported, residual.Ignored, residual.Compatibility, residual.Preserved)
 		}
-		equivalent, err := graphplan.Equivalent(actual, desired, options)
-		if err != nil {
-			return report, fmt.Errorf("compare fingerprints on pass %d: %w", pass, err)
-		}
-		actualFingerprint, err := graphplan.Fingerprint(actual, options)
+		// Compare the two catalog graphs independently of the residual planner.
+		actualFingerprint, err := actual.Fingerprint()
 		if err != nil {
 			return report, err
 		}
-		desiredFingerprint, err := graphplan.Fingerprint(desired, options)
+		desiredFingerprint, err := desired.Fingerprint()
 		if err != nil {
 			return report, err
 		}
-		if !equivalent || actualFingerprint != desiredFingerprint {
+		if actualFingerprint != desiredFingerprint {
 			return report, fmt.Errorf("fingerprints differ on pass %d: actual=%s desired=%s", pass, actualFingerprint, desiredFingerprint)
 		}
 		if pass > 1 && (report.ActualFingerprint != actualFingerprint || report.DesiredFingerprint != desiredFingerprint) {

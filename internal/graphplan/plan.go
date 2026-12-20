@@ -872,52 +872,25 @@ func Equivalent(current, desired *pgschema.Snapshot, options Options) (bool, err
 // Selected extension versions are normalized, while every other extension
 // attribute and graph edge remains identity-bearing.
 func Fingerprint(snapshot *pgschema.Snapshot, options Options) (string, error) {
-	selected := make(map[string]bool, len(options.IgnoreExtensionVersions))
-	for _, name := range options.IgnoreExtensionVersions {
-		selected[name] = true
+	if len(options.IgnoreExtensionVersions) == 0 {
+		return snapshot.Fingerprint()
 	}
-	normalized, err := snapshotWithNormalizedExtensionVersions(snapshot, selected)
+	normalized, err := snapshot.Project(func(object pgschema.Object) (pgschema.Object, bool) {
+		if extension, ok := object.(pgschema.Extension); ok && slices.Contains(options.IgnoreExtensionVersions, extension.Name) {
+			extension.Version = ""
+			return extension, true
+		}
+		return object, true
+	}, nil)
 	if err != nil {
 		return "", err
 	}
 	return normalized.Fingerprint()
 }
 
-func snapshotWithNormalizedExtensionVersions(source *pgschema.Snapshot, names map[string]bool) (*pgschema.Snapshot, error) {
-	result := pgschema.New()
-	for _, object := range source.Objects() {
-		if extension, ok := object.(pgschema.Extension); ok && names[extension.Name] {
-			extension.Version = ""
-			object = extension
-		}
-		if err := result.Add(object); err != nil {
-			return nil, err
-		}
-	}
-	for _, id := range source.IDs() {
-		for _, dependency := range source.Dependencies(id) {
-			if err := result.AddDependency(id, dependency); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, selector := range source.Unsupported() {
-		if err := result.AddUnsupported(selector); err != nil {
-			return nil, err
-		}
-	}
-	for _, selector := range source.Ignored() {
-		if err := result.AddIgnored(selector); err != nil {
-			return nil, err
-		}
-	}
-	return result, nil
-}
-
 func ignoredExtensionVersionEvidence(changes []change.Change, names []string) []string {
-	selected := make(map[string]bool, len(names))
-	for _, name := range names {
-		selected[name] = true
+	if len(names) == 0 {
+		return nil
 	}
 	var evidence []string
 	for _, item := range changes {
@@ -926,7 +899,7 @@ func ignoredExtensionVersionEvidence(changes []change.Change, names []string) []
 		}
 		before, beforeOK := item.Before.(pgschema.Extension)
 		after, afterOK := item.After.(pgschema.Extension)
-		if beforeOK && afterOK && before.Version != after.Version && selected[after.Name] {
+		if beforeOK && afterOK && before.Version != after.Version && slices.Contains(names, after.Name) {
 			evidence = append(evidence, "extension_version_ignored:"+after.Name)
 		}
 	}

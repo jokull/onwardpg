@@ -930,6 +930,38 @@ func TestBuildSelectivelyIgnoresExtensionVersionUpdates(t *testing.T) {
 	}
 }
 
+func TestFingerprintNormalizesOnlySelectedVersions(t *testing.T) {
+	snapshot := func(version string) *pgschema.Snapshot {
+		schema := pgschema.Schema{Name: "app"}
+		extension := pgschema.Extension{Schema: schema.Name, Name: "pgcrypto", Version: version}
+		graph := snapshotForTest(t, schema, extension)
+		if err := graph.AddDependency(extension.ObjectID(), schema.ObjectID()); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.AddIgnored("ignored"); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.AddUnsupported("unsupported"); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	original := snapshot("1.3")
+	for _, version := range []string{"", "1.3"} {
+		var options Options
+		if version == "" {
+			options.IgnoreExtensionVersions = []string{"pgcrypto"}
+		}
+		want, err := snapshot(version).Fingerprint()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := Fingerprint(original, options); err != nil || got != want {
+			t.Fatalf("version %q: fingerprint = %q, %v, want %q", version, got, err, want)
+		}
+	}
+}
+
 func TestBuildRendersExtensionSchemaMove(t *testing.T) {
 	current, desired := pgschema.New(), pgschema.New()
 	before := pgschema.Extension{Schema: "old_schema", Name: "pgcrypto", Version: "1.3"}

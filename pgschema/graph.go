@@ -710,8 +710,8 @@ func (s *Snapshot) Project(transform func(Object) (Object, bool), keepUnsupporte
 	}
 
 	projected := New()
-	retained := make(map[ID]struct{}, len(s.objects))
-	for _, id := range s.IDs() {
+	ids := s.canonicalOrder()
+	for _, id := range ids {
 		object, keep := transform(s.objects[id])
 		if !keep {
 			continue
@@ -725,14 +725,13 @@ func (s *Snapshot) Project(transform func(Object) (Object, bool), keepUnsupporte
 		if err := projected.Add(object); err != nil {
 			return nil, fmt.Errorf("project snapshot: %w", err)
 		}
-		retained[id] = struct{}{}
 	}
-	for _, id := range s.IDs() {
-		if _, keep := retained[id]; !keep {
+	for _, id := range ids {
+		if _, keep := projected.objects[id]; !keep {
 			continue
 		}
 		for _, dependency := range s.Dependencies(id) {
-			if _, keep := retained[dependency]; !keep {
+			if _, keep := projected.objects[dependency]; !keep {
 				return nil, fmt.Errorf("project snapshot: retained object %s depends on removed object %s", id, dependency)
 			}
 			if err := projected.AddDependency(id, dependency); err != nil {
@@ -784,20 +783,15 @@ func ValidateObjectOrder(snapshot *Snapshot, order []ID) error {
 	if snapshot == nil {
 		return fmt.Errorf("object order requires a snapshot")
 	}
-	ids := snapshot.IDs()
-	if len(order) != len(ids) {
-		return fmt.Errorf("object order has %d IDs, want %d", len(order), len(ids))
-	}
-	known := make(map[ID]struct{}, len(ids))
-	for _, id := range ids {
-		known[id] = struct{}{}
+	if len(order) != len(snapshot.objects) {
+		return fmt.Errorf("object order has %d IDs, want %d", len(order), len(snapshot.objects))
 	}
 	seen := make(map[ID]struct{}, len(order))
 	for _, id := range order {
 		if !id.Valid() {
 			return fmt.Errorf("object order contains invalid ID %q", id.String())
 		}
-		if _, exists := known[id]; !exists {
+		if _, exists := snapshot.objects[id]; !exists {
 			return fmt.Errorf("object order contains unknown ID %s", id)
 		}
 		if _, exists := seen[id]; exists {
@@ -885,7 +879,7 @@ type canonicalSnapshot struct {
 // dependency insertion order do not affect the output.
 func (s *Snapshot) CanonicalJSON() ([]byte, error) {
 	nodes := make([]canonicalNode, 0, len(s.objects))
-	for _, id := range s.IDs() {
+	for _, id := range s.canonicalOrder() {
 		object := s.objects[id]
 		if column, ok := object.(Column); ok {
 			// Physical attnum remains available on the typed snapshot for
