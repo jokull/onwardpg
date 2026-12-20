@@ -149,8 +149,15 @@ func hintReachable(current, desired *pgschema.Snapshot, target protocol.Hint, an
 				return false, err
 			}
 			for i, choice := range choices {
-				next := currentState
 				answer := answerForChoice(question, question.Choices[i], choice.Hint)
+				// Two hypothetical renames cannot share a destination. Other
+				// branches may still reach the requested hint.
+				if choice.Hint.Kind == "rename" && slices.ContainsFunc(currentState.Answers, func(previous protocol.Answer) bool {
+					return previous.Kind == answer.Kind && previous.Value == answer.Value
+				}) {
+					continue
+				}
+				next := currentState
 				next.Answers = append(slices.Clone(currentState.Answers), answer)
 				queue = append(queue, next)
 			}

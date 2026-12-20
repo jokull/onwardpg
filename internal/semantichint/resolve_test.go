@@ -229,3 +229,19 @@ func joinResolutionSQL(resolution Resolution) string {
 	}
 	return strings.Join(statements, "\n")
 }
+
+func TestResolveDefersBackfillWhenTwoRenamesCompeteForOneTarget(t *testing.T) {
+	current, desired, _ := renameFixture(t)
+	table := pgschema.Table{Schema: "public", Name: "users"}
+	if err := current.Add(pgschema.Column{Table: table.ObjectID(), Name: "nickname", Type: "text"}); err != nil {
+		t.Fatal(err)
+	}
+	later := protocol.Hint{Kind: "rename_backfill", Name: []string{"public", "users", "nickname"}, Strategy: "single_transaction"}
+	resolution, err := Resolve(current, desired, []protocol.Hint{later}, graphplan.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolution.Result.Status != protocol.NeedsInput || len(resolution.Deferred) != 1 || len(resolution.Answers.Answers) != 0 {
+		t.Fatalf("expected a reachable backfill with the rename still undecided, got %#v", resolution)
+	}
+}
