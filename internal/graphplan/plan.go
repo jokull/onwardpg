@@ -671,15 +671,10 @@ func Build(current, desired *pgschema.Snapshot, answers protocol.Answers, option
 	}
 	if options.UnsortedDump {
 		markUnsortedDump(&result)
-		assignStatementIDs(result.Statements)
-		if err := rebuildUnsortedBatches(&result); err != nil {
-			return protocol.Result{}, err
-		}
-	} else {
-		assignStatementIDs(result.Statements)
-		if err := rebuildBatches(&result); err != nil {
-			return protocol.Result{}, err
-		}
+	}
+	assignStatementIDs(result.Statements)
+	if err := rebuildBatches(&result, options.UnsortedDump); err != nil {
+		return protocol.Result{}, err
 	}
 	if unsupported := expandContractViolations(result.Statements); len(unsupported) > 0 {
 		return unsupportedResult(result, resolver, unsupported)
@@ -9365,58 +9360,50 @@ func manualWorkStatementPhase(work protocol.ManualWork, phase string, hazards ..
 // batch with one such statement can be sent as written. The phase file then
 // has one "-- onwardpg:batch nontransactional" line for each such statement,
 // and an edited phase, which is split only at those lines, stays executable.
-func rebuildBatches(result *protocol.Result) error {
-	orderedPhases := []string{protocol.PhaseExpand, protocol.PhaseContract}
-	byPhase := make(map[string][]protocol.Statement, len(orderedPhases))
+func rebuildBatches(result *protocol.Result, unsorted bool) error {
+	seenContract, needsGrouping := false, false
 	for _, item := range result.Statements {
 		if !protocol.ValidPhase(item.Phase) {
 			return fmt.Errorf("unknown statement phase %q", item.Phase)
 		}
-		byPhase[item.Phase] = append(byPhase[item.Phase], item)
+		if item.Phase == protocol.PhaseContract {
+			seenContract = true
+		} else if seenContract {
+			needsGrouping = true
+		}
 	}
-	result.Statements, result.Batches = nil, nil
-	for _, phase := range orderedPhases {
-		phaseBatch := 0
-		for _, item := range byPhase[phase] {
-			result.Statements = append(result.Statements, item)
-			transactional := !item.NonTransactional
-			if len(result.Batches) > 0 {
-				last := &result.Batches[len(result.Batches)-1]
-				lastIsManual := len(last.Statements) > 0 && last.Statements[len(last.Statements)-1].Manual != nil
-				if transactional && last.Phase == phase && last.Transactional && !lastIsManual && item.Manual == nil && !item.BatchBoundaryBefore {
-					last.Statements = append(last.Statements, item)
-					continue
+	if !unsorted && needsGrouping {
+		ordered := make([]protocol.Statement, 0, len(result.Statements))
+		for _, phase := range []string{protocol.PhaseExpand, protocol.PhaseContract} {
+			for _, item := range result.Statements {
+				if item.Phase == phase {
+					ordered = append(ordered, item)
 				}
 			}
-			phaseBatch++
-			result.Batches = append(result.Batches, protocol.Batch{
-				ID: fmt.Sprintf("batch-%s-%03d", phase, phaseBatch), Phase: phase,
-				Transactional: transactional, Statements: []protocol.Statement{item},
-			})
 		}
+		result.Statements = ordered
 	}
-	return nil
-}
 
-func rebuildUnsortedBatches(result *protocol.Result) error {
-	statements := append([]protocol.Statement(nil), result.Statements...)
-	result.Statements, result.Batches = nil, nil
-	phaseBatches := make(map[string]int)
-	for _, item := range statements {
-		result.Statements = append(result.Statements, item)
-		transactional := !item.NonTransactional
-		if len(result.Batches) > 0 {
-			last := &result.Batches[len(result.Batches)-1]
-			if transactional && last.Transactional && !item.BatchBoundaryBefore {
-				last.Statements = append(last.Statements, item)
-				continue
+	result.Batches = nil
+	counts := make(map[string]int)
+	for remaining := result.Statements; len(remaining) > 0; {
+		first := remaining[0]
+		n := 1
+		if !first.NonTransactional && first.Manual == nil {
+			for n < len(remaining) {
+				next := remaining[n]
+				if next.Phase != first.Phase || next.NonTransactional || next.Manual != nil || next.BatchBoundaryBefore {
+					break
+				}
+				n++
 			}
 		}
-		phaseBatches[item.Phase]++
+		counts[first.Phase]++
 		result.Batches = append(result.Batches, protocol.Batch{
-			ID: fmt.Sprintf("batch-%s-%03d", item.Phase, phaseBatches[item.Phase]), Phase: item.Phase,
-			Transactional: transactional, Statements: []protocol.Statement{item},
+			ID: fmt.Sprintf("batch-%s-%03d", first.Phase, counts[first.Phase]), Phase: first.Phase,
+			Transactional: !first.NonTransactional, Statements: slices.Clone(remaining[:n]),
 		})
+		remaining = remaining[n:]
 	}
 	return nil
 }

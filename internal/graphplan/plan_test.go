@@ -4564,9 +4564,30 @@ func TestBuildDropsSameNamedIndexBeforeMovingItToAnotherTable(t *testing.T) {
 	}
 }
 
+func TestUnsortedBatchesRespectManualAndPhaseBoundaries(t *testing.T) {
+	result := protocol.Result{Statements: []protocol.Statement{
+		{Phase: protocol.PhaseContract},
+		{Phase: protocol.PhaseExpand},
+		{Phase: protocol.PhaseExpand, Manual: &protocol.ManualWork{Summary: "separate job"}},
+		{Phase: protocol.PhaseExpand},
+		{Phase: protocol.PhaseContract},
+	}}
+	if err := rebuildBatches(&result, true); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"batch-contract-001", "batch-expand-001", "batch-expand-002", "batch-expand-003", "batch-contract-002"}
+	var got []string
+	for _, batch := range result.Batches {
+		got = append(got, batch.ID)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unsorted batches = %v, want %v", got, want)
+	}
+}
+
 func TestRebuildBatchesRejectsUnknownPhase(t *testing.T) {
 	result := protocol.Result{Statements: []protocol.Statement{{SQL: "SELECT 1;", Phase: "typo", Safety: "safe"}}}
-	if err := rebuildBatches(&result); err == nil {
+	if err := rebuildBatches(&result, false); err == nil {
 		t.Fatal("expected unknown phase to be rejected")
 	}
 }
@@ -4592,9 +4613,9 @@ func TestRebuildBatchesGivesEachNonTransactionalStatementItsOwnBatch(t *testing.
 		{"batch-expand-001", true, 2}, {"batch-expand-002", false, 1}, {"batch-expand-003", false, 1},
 		{"batch-contract-001", false, 1}, {"batch-contract-002", false, 1},
 	}
-	for name, rebuild := range map[string]func(*protocol.Result) error{"sorted": rebuildBatches, "unsorted": rebuildUnsortedBatches} {
+	for name, unsorted := range map[string]bool{"sorted": false, "unsorted": true} {
 		result := protocol.Result{Statements: append([]protocol.Statement(nil), statements...)}
-		if err := rebuild(&result); err != nil {
+		if err := rebuildBatches(&result, unsorted); err != nil {
 			t.Fatal(err)
 		}
 		if len(result.Batches) != len(want) {
