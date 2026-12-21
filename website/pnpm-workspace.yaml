@@ -10,3 +10,9 @@ overrides:
   undici@>=7.0.0 <7.30.1: 7.30.1
   zod@>=4.0.0 <4.6.6: 4.6.6
   sharp@<0.35.5: 0.35.5
+  # @astrojs/vercel (via blume) > @vercel/nft > @mapbox/node-pre-gyp still asks for tar@^7.
+  tar@<8.0.2: 8.1.10
+  cross-spawn@<7.1.1: 7.1.2
+  vite@>=8.3.0 <8.3.7: 8.4.4
+  # Peer resolution otherwise picks a 2.0 beta runtime that breaks astro2tsx (blume check).
+  '@emnapi/runtime@>=2.0.0-0': 1.11.3

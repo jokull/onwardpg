@@ -15,8 +15,8 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Exercise native Windows job and process behavior
@@ -26,11 +26,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - name: Test
@@ -86,12 +86,12 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Check out pinned Atlas reference
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ariga/atlas
           ref: a5e0aecc2bb64143bf522734f8ad88e04885fca6
@@ -100,7 +100,7 @@ jobs:
       - name: Build pinned Atlas
         run: (cd .atlas/cmd/atlas && go build -o "$GITHUB_WORKSPACE/.tools/atlas-pinned" .)
       - name: Check out pinned Stripe pg-schema-diff reference
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: stripe/pg-schema-diff
           ref: 6208f8f3ceccae8ca634055dc47907a6a864cb76
@@ -150,8 +150,8 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Compiled-CLI release contract
@@ -162,7 +162,7 @@ jobs:
         run: scripts/test-acceptance.sh
       - name: Upload acceptance evidence on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: acceptance-pg${{ matrix.postgres }}
           path: .artifacts/acceptance-pg${{ matrix.postgres }}
@@ -174,11 +174,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
